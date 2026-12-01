@@ -1,0 +1,119 @@
+export type ActionType = 'proxy' | 'direct' | 'block';
+
+export interface ProxyConfig {
+  type: 'socks5' | 'http';
+  address: string;
+  username?: string;
+  password?: string;
+}
+
+export interface Rule {
+  name: string;
+  enabled?: boolean;
+  processes: string[];
+  ports?: number[];
+  action: ActionType;
+  proxy?: string;
+}
+
+export interface AppConfig {
+  redirect_port: number;
+  bypass_private_ips: boolean;
+  sniff_sni: boolean;
+  sniff_timeout_ms: number;
+  log_level: string;
+  close_to_tray?: boolean;
+  proxies: Record<string, ProxyConfig>;
+  rules: Rule[];
+  default_action: ActionType;
+  default_proxy?: string;
+}
+
+export interface TrafficPoint {
+  ts: number;
+  tx_rate: number;
+  rx_rate: number;
+  active: number;
+}
+
+export interface TelemetrySummary {
+  active_conns: number;
+  total_proxied: number;
+  total_direct: number;
+  total_blocked: number;
+  total_errors: number;
+  total_tx_bytes: number;
+  total_rx_bytes: number;
+  current_tx_bps: number;
+  current_rx_bps: number;
+  history: TrafficPoint[];
+}
+
+export interface AppStatus {
+  version: string;
+  pid: number;
+  is_admin: boolean;
+  engine_running: boolean;
+  engine_error?: string;
+  started_at?: number;
+  config_path: string;
+  log_path: string;
+  windivert_ready: boolean;
+  active_redirect_port?: number;
+  summary: TelemetrySummary;
+}
+
+export interface ConnRecord {
+  id: number;
+  pid: number;
+  proc_name: string;
+  proc_path?: string;
+  target_host: string;
+  target_ip: string;
+  target_port: number;
+  protocol: string;
+  rule_name: string;
+  action: ActionType;
+  proxy_key?: string;
+  proxy_addr?: string;
+  status: 'active' | 'closed' | 'error' | 'blocked';
+  error?: string;
+  bytes_sent: number;
+  bytes_recv: number;
+  started_at: number;
+  ended_at?: number;
+  duration_ms: number;
+}
+
+export interface LogEntry {
+  id: number;
+  time: string;
+  level: string;
+  message: string;
+}
+
+export interface RunningProcess {
+  name: string;
+  path: string;
+  count: number;
+  pid: number;
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  proxy_type: string;
+  address: string;
+  target: string;
+  tcp_ms: number;
+  total_ms: number;
+  status_code?: number;
+  status_text?: string;
+  error?: string;
+  checked_at_ms: number;
+}
+
+export interface StreamFrame {
+  status: AppStatus;
+  connections: ConnRecord[];
+  logs: LogEntry[];
+}

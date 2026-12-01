@@ -1,0 +1,21 @@
+# Local runtime config & logs (see config.example.json for template)
+config.json
+*.log
+
+# Compiled binaries & third-party WinDivert drivers
+*.exe
+*.dll
+*.sys
+*.syso
+
+# Frontend build outputs & dependencies
+frontend/node_modules/
+frontend/dist/
+internal/ui/dist/*
+!internal/ui/dist/.gitkeep
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

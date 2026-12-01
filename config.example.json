@@ -1,0 +1,39 @@
+{
+  "redirect_port": 38990,
+  "bypass_private_ips": true,
+  "sniff_sni": true,
+  "sniff_timeout_ms": 250,
+  "log_level": "info",
+  "close_to_tray": true,
+  "proxies": {
+    "local_socks5": {
+      "type": "socks5",
+      "address": "127.0.0.1:7890",
+      "username": "",
+      "password": ""
+    },
+    "local_http": {
+      "type": "http",
+      "address": "127.0.0.1:7890",
+      "username": "",
+      "password": ""
+    }
+  },
+  "rules": [
+    {
+      "name": "BypassLocalProxyClients",
+      "enabled": true,
+      "processes": ["clash-verge.exe", "mihomo.exe", "v2rayN.exe"],
+      "action": "direct"
+    },
+    {
+      "name": "ExampleProxiedApps",
+      "enabled": true,
+      "processes": ["curl.exe"],
+      "action": "proxy",
+      "proxy": "local_socks5"
+    }
+  ],
+  "default_action": "direct",
+  "default_proxy": ""
+}
