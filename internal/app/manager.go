@@ -5,16 +5,15 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"mini-proxifier/internal/config"
 	"mini-proxifier/internal/engine"
 	"mini-proxifier/internal/proc"
 	"mini-proxifier/internal/telemetry"
+	"mini-proxifier/internal/windivert"
 )
 
 const AppVersion = "0.2.0"
@@ -232,17 +231,12 @@ func (m *Manager) Status() Status {
 // EmergencyCleanup stops the engine and removes any lingering WinDivert driver service.
 func (m *Manager) EmergencyCleanup() string {
 	m.StopEngine()
-	var out string
-	for _, args := range [][]string{{"stop", "WinDivert"}, {"delete", "WinDivert"}} {
-		cmd := exec.Command("sc.exe", args...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		b, _ := cmd.CombinedOutput()
-		if len(b) > 0 {
-			out += string(b) + "\n"
-		}
+	if err := windivert.UnloadDriver(); err != nil {
+		log.Printf("[WARN]  Emergency WinDivert cleanup: %v", err)
+		return err.Error()
 	}
-	log.Printf("[WARN]  Emergency WinDivert cleanup executed")
-	return out
+	log.Printf("[WARN]  Emergency WinDivert cleanup executed: driver unloaded cleanly")
+	return "WinDivert kernel driver stopped and unregistered cleanly."
 }
 
 func fileExists(p string) bool {

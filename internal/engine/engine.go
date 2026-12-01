@@ -165,6 +165,11 @@ func (e *Engine) Run(ctx context.Context) error {
 	log.Printf("[STOP]  Shutting down WinDivert handles and listeners...")
 	e.shutdown()
 	e.wg.Wait()
+	if err := windivert.UnloadDriver(); err != nil {
+		log.Printf("[WARN]  WinDivert kernel driver service unload skipped: %v", err)
+	} else {
+		log.Printf("[STOP]  WinDivert kernel driver unloaded cleanly.")
+	}
 	return nil
 }
 

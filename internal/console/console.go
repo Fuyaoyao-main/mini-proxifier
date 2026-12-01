@@ -49,9 +49,9 @@ func RegisterCloseHandler(onShutdown func()) {
 		// 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE, 5=CTRL_LOGOFF, 6=CTRL_SHUTDOWN
 		once.Do(func() {
 			onShutdown()
-			// Give shutdown goroutine a brief moment to close WinDivert handles on CTRL_CLOSE.
+			// Give shutdown goroutine enough time to close WinDivert handles and unload driver on CTRL_CLOSE.
 			if ctrlType == 2 {
-				time.Sleep(400 * time.Millisecond)
+				time.Sleep(1200 * time.Millisecond)
 			}
 		})
 		return 1
