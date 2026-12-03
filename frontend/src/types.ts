@@ -23,6 +23,9 @@ export interface AppConfig {
   sniff_timeout_ms: number;
   log_level: string;
   close_to_tray?: boolean;
+  disable_system_proxy?: boolean;
+  restore_system_proxy_on_stop?: boolean;
+  block_quic_for_proxy?: boolean;
   proxies: Record<string, ProxyConfig>;
   rules: Rule[];
   default_action: ActionType;
@@ -60,6 +63,10 @@ export interface AppStatus {
   log_path: string;
   windivert_ready: boolean;
   active_redirect_port?: number;
+  sys_proxy_enabled: boolean;
+  sys_proxy_server?: string;
+  sys_proxy_guard_active: boolean;
+  sys_proxy_suppressed: number;
   summary: TelemetrySummary;
 }
 

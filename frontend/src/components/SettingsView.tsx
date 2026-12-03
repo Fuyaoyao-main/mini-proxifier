@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
+import { Globe, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
 import type { AppConfig, AppStatus } from '../types';
 import { api } from '../api';
 
@@ -24,6 +24,9 @@ export const SettingsView: React.FC<Props> = ({
   const [sniffTimeout, setSniffTimeout] = useState(String(config.sniff_timeout_ms));
   const [logLevel, setLogLevel] = useState(config.log_level);
   const [closeToTray, setCloseToTray] = useState(config.close_to_tray !== false);
+  const [disableSysProxy, setDisableSysProxy] = useState(!!config.disable_system_proxy);
+  const [restoreSysProxy, setRestoreSysProxy] = useState(config.restore_system_proxy_on_stop !== false);
+  const [blockQUIC, setBlockQUIC] = useState(config.block_quic_for_proxy !== false);
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState(false);
 
@@ -34,6 +37,9 @@ export const SettingsView: React.FC<Props> = ({
     setSniffTimeout(String(config.sniff_timeout_ms));
     setLogLevel(config.log_level);
     setCloseToTray(config.close_to_tray !== false);
+    setDisableSysProxy(!!config.disable_system_proxy);
+    setRestoreSysProxy(config.restore_system_proxy_on_stop !== false);
+    setBlockQUIC(config.block_quic_for_proxy !== false);
   }, [config]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -61,6 +67,9 @@ export const SettingsView: React.FC<Props> = ({
           sniff_timeout_ms: timeoutNum,
           log_level: logLevel,
           close_to_tray: closeToTray,
+          disable_system_proxy: disableSysProxy,
+          restore_system_proxy_on_stop: restoreSysProxy,
+          block_quic_for_proxy: blockQUIC,
         },
         portChanged ? '设置已保存（转发端口变更需重启引擎生效）' : '系统设置已保存并实时生效'
       );
@@ -102,6 +111,85 @@ export const SettingsView: React.FC<Props> = ({
 
       <div className="settings-scroll">
         <form id="settings-form" onSubmit={handleSave}>
+          <section className="settings-section">
+            <h2>系统代理接管与浏览器优化</h2>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Globe size={15} color={status.sys_proxy_enabled ? 'var(--amber)' : 'var(--emerald)'} />
+                  当前 Windows 系统代理状态
+                </div>
+                <div className="setting-desc mono">
+                  {status.sys_proxy_enabled
+                    ? `已开启 (${status.sys_proxy_server || '手动代理'})`
+                    : '已关闭（浏览器与系统应用默认直连，由 Mini-Proxifier 规则表统一接管）'}
+                  {status.sys_proxy_guard_active &&
+                    ` · 接管守卫运行中（已压制外部改写 ${status.sys_proxy_suppressed} 次）`}
+                </div>
+              </div>
+              <span className={`tag ${status.sys_proxy_guard_active ? 'tag-proxy' : status.sys_proxy_enabled ? 'tag-warn' : 'tag-direct'}`}>
+                {status.sys_proxy_guard_active
+                  ? '接管守卫中'
+                  : status.sys_proxy_enabled
+                  ? '系统代理开启'
+                  : '系统直连'}
+              </span>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">自动禁用系统代理（接管模式）</div>
+                <div className="setting-desc">
+                  引擎启动后自动关闭 Windows「使用代理服务器」并实时守卫注册表，防止上游代理软件启动时重新勾上；便于将全部进程分流统一收口在 Mini-Proxifier 规则表中
+                </div>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={disableSysProxy}
+                  onChange={(e) => setDisableSysProxy(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+
+            <div className="setting-row" style={{ opacity: disableSysProxy ? 1 : 0.55 }}>
+              <div className="setting-info">
+                <div className="setting-name">停止或退出时恢复原系统代理</div>
+                <div className="setting-desc">
+                  关闭接管模式、停止引擎或退出程序时，如果启动前 Windows 系统代理原本是开启状态，则自动将其还原
+                </div>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={restoreSysProxy}
+                  disabled={!disableSysProxy}
+                  onChange={(e) => setRestoreSysProxy(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">对代理进程自动阻断 UDP 443（QUIC）</div>
+                <div className="setting-desc">
+                  自动丢弃命中代理或阻断规则进程的 UDP 443 流量，让 Chrome / Electron 秒级无感回退至 TCP 443 走代理与 SNI 域名分流；直连进程（如 Edge）保持原生 HTTP/3 不受影响
+                </div>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={blockQUIC}
+                  onChange={(e) => setBlockQUIC(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+          </section>
+
           <section className="settings-section">
             <h2>拦截引擎与流量识别</h2>
 

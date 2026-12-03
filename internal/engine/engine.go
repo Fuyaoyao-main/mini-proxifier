@@ -17,12 +17,19 @@ import (
 	"mini-proxifier/internal/config"
 	"mini-proxifier/internal/proc"
 	"mini-proxifier/internal/sniff"
+	"mini-proxifier/internal/sysproxy"
 	"mini-proxifier/internal/telemetry"
 	"mini-proxifier/internal/upstream"
 	"mini-proxifier/internal/windivert"
 )
 
+const (
+	ipProtoTCP uint8 = 6
+	ipProtoUDP uint8 = 17
+)
+
 type sockCacheKey struct {
+	Proto     uint8
 	LocalIP   netip.Addr
 	LocalPort uint16
 }
@@ -30,6 +37,11 @@ type sockCacheKey struct {
 type sockCacheVal struct {
 	PID       uint32
 	Timestamp time.Time
+}
+
+type quicLogKey struct {
+	PID   uint32
+	DstIP netip.Addr
 }
 
 // Engine runs WinDivert SOCKET + NETWORK interception and the local transparent proxy relay.
@@ -40,8 +52,11 @@ type Engine struct {
 	resolver     *proc.Resolver
 	nat          *NATTable
 	store        *telemetry.Store
+	sysGuard     *sysproxy.Guard
 	sockMu       sync.RWMutex
 	sockCache    map[sockCacheKey]sockCacheVal
+	quicLogMu    sync.Mutex
+	quicLastLog  map[quicLogKey]time.Time
 
 	netHandle  *windivert.Handle
 	sockHandle *windivert.Handle
@@ -55,26 +70,58 @@ func New(cfg *config.Config) *Engine {
 }
 
 func NewWithStore(cfg *config.Config, store *telemetry.Store) *Engine {
+	return NewWithCallbacks(cfg, store, nil)
+}
+
+func NewWithCallbacks(cfg *config.Config, store *telemetry.Store, onSysProxyChange func()) *Engine {
 	e := &Engine{
 		redirectPort: cfg.RedirectPort,
 		selfPID:      uint32(os.Getpid()),
 		resolver:     proc.NewResolver(),
 		nat:          NewNATTable(),
 		store:        store,
+		sysGuard:     sysproxy.NewGuard(onSysProxyChange),
 		sockCache:    make(map[sockCacheKey]sockCacheVal, 512),
+		quicLastLog:  make(map[quicLogKey]time.Time, 64),
 	}
 	e.cfgPtr.Store(cfg.Clone())
 	return e
 }
 
-// ReloadConfig atomically swaps rules, proxies, SNI, and logging settings while running.
+// ReloadConfig atomically swaps rules, proxies, SNI, QUIC, and system-proxy takeover settings while running.
 func (e *Engine) ReloadConfig(cfg *config.Config) {
 	if cfg == nil {
 		return
 	}
-	e.cfgPtr.Store(cfg.Clone())
-	log.Printf("[READY] Rules & proxies hot-reloaded (%d rules, %d proxies, default=%s)",
-		len(cfg.Rules), len(cfg.Proxies), cfg.DefaultAction)
+	cloned := cfg.Clone()
+	e.cfgPtr.Store(cloned)
+	e.syncSystemProxy(cloned)
+	log.Printf("[READY] Rules & proxies hot-reloaded (%d rules, %d proxies, default=%s, sysproxy_takeover=%v, block_quic=%v)",
+		len(cloned.Rules), len(cloned.Proxies), cloned.DefaultAction, cloned.DisableSystemProxy, cloned.ShouldBlockQUICForProxy())
+}
+
+func (e *Engine) syncSystemProxy(cfg *config.Config) {
+	if e.sysGuard == nil || cfg == nil {
+		return
+	}
+	if cfg.DisableSystemProxy {
+		if err := e.sysGuard.Start(cfg.ShouldRestoreSystemProxy()); err != nil {
+			log.Printf("[WARN]  System proxy takeover failed: %v", err)
+		}
+	} else {
+		e.sysGuard.Stop()
+	}
+}
+
+func (e *Engine) SysProxyGuardActive() bool {
+	return e.sysGuard != nil && e.sysGuard.IsActive()
+}
+
+func (e *Engine) SysProxySuppressedCount() int64 {
+	if e.sysGuard == nil {
+		return 0
+	}
+	return e.sysGuard.SuppressedCount()
 }
 
 func (e *Engine) currentConfig() *config.Config {
@@ -104,17 +151,17 @@ func (e *Engine) Run(ctx context.Context) error {
 		e.ln6 = ln6
 	}
 
-	// Open WinDivert SOCKET layer (sniff-only) to cache PID on TCP CONNECT immediately.
-	sockH, err := windivert.Open("tcp", windivert.LayerSocket, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
+	// Open WinDivert SOCKET layer (sniff-only) to cache PID on TCP/UDP BIND & CONNECT immediately.
+	sockH, err := windivert.Open("tcp or udp", windivert.LayerSocket, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
 	if err != nil {
 		e.closeListeners()
 		return fmt.Errorf("open WinDivert SOCKET layer: %w", err)
 	}
 	e.sockHandle = sockH
 
-	// Open WinDivert NETWORK layer for outbound non-loopback TCP packets only.
-	// Inbound internet downloads and loopback traffic bypass user-space completely!
-	netH, err := windivert.Open("outbound and !loopback and tcp", windivert.LayerNetwork, 0, 0)
+	// Open WinDivert NETWORK layer for outbound non-loopback TCP and UDP:443 (QUIC) packets only.
+	// Inbound downloads, loopback traffic, and non-443 UDP (DNS/games/WebRTC) bypass user-space completely!
+	netH, err := windivert.Open("outbound and !loopback and (tcp or (udp and udp.DstPort == 443))", windivert.LayerNetwork, 0, 0)
 	if err != nil {
 		_ = sockH.Close()
 		e.closeListeners()
@@ -124,8 +171,12 @@ func (e *Engine) Run(ctx context.Context) error {
 	_ = netH.SetParam(windivert.ParamQueueSize, 33554432)
 	e.netHandle = netH
 
-	log.Printf("[READY] Mini-Proxifier active | redirect_port=%d | bypass_private=%v | sniff_sni=%v",
-		e.redirectPort, cfg.BypassPrivateIPs, cfg.SniffSNI)
+	// Activate system proxy takeover guard if configured (and always stop/restore on exit).
+	e.syncSystemProxy(cfg)
+	defer e.sysGuard.Stop()
+
+	log.Printf("[READY] Mini-Proxifier active | redirect_port=%d | bypass_private=%v | sniff_sni=%v | sysproxy_takeover=%v | block_quic=%v",
+		e.redirectPort, cfg.BypassPrivateIPs, cfg.SniffSNI, cfg.DisableSystemProxy, cfg.ShouldBlockQUICForProxy())
 	for _, r := range cfg.Rules {
 		if !r.IsEnabled() {
 			continue
@@ -203,28 +254,31 @@ func (e *Engine) runSocketLoop() {
 			return
 		}
 		ev := addr.Event()
-		if ev != windivert.EventSocketConnect && ev != windivert.EventSocketClose {
+		if ev != windivert.EventSocketConnect && ev != windivert.EventSocketBind && ev != windivert.EventSocketClose {
 			continue
 		}
 		sd := addr.Socket()
+		if sd.Protocol != ipProtoTCP && sd.Protocol != ipProtoUDP {
+			continue
+		}
 		localIP := addr.SocketLocalIP().Unmap()
-		key := sockCacheKey{LocalIP: localIP, LocalPort: sd.LocalPort}
-		if ev == windivert.EventSocketConnect {
+		key := sockCacheKey{Proto: sd.Protocol, LocalIP: localIP, LocalPort: sd.LocalPort}
+		if ev == windivert.EventSocketClose {
 			e.sockMu.Lock()
-			e.sockCache[key] = sockCacheVal{PID: sd.ProcessID, Timestamp: time.Now()}
+			delete(e.sockCache, key)
 			e.sockMu.Unlock()
 		} else {
 			e.sockMu.Lock()
-			delete(e.sockCache, key)
+			e.sockCache[key] = sockCacheVal{PID: sd.ProcessID, Timestamp: time.Now()}
 			e.sockMu.Unlock()
 		}
 	}
 }
 
-func (e *Engine) lookupPID(isV6 bool, localIP netip.Addr, localPort uint16) (uint32, bool) {
+func (e *Engine) lookupPID(proto uint8, isV6 bool, localIP netip.Addr, localPort uint16) (uint32, bool) {
 	ip := localIP.Unmap()
 	e.sockMu.RLock()
-	val, ok := e.sockCache[sockCacheKey{LocalIP: ip, LocalPort: localPort}]
+	val, ok := e.sockCache[sockCacheKey{Proto: proto, LocalIP: ip, LocalPort: localPort}]
 	if !ok {
 		var unspec netip.Addr
 		if isV6 {
@@ -232,16 +286,25 @@ func (e *Engine) lookupPID(isV6 bool, localIP netip.Addr, localPort uint16) (uin
 		} else {
 			unspec = netip.AddrFrom4([4]byte{})
 		}
-		val, ok = e.sockCache[sockCacheKey{LocalIP: unspec, LocalPort: localPort}]
+		val, ok = e.sockCache[sockCacheKey{Proto: proto, LocalIP: unspec, LocalPort: localPort}]
 	}
 	e.sockMu.RUnlock()
 	if ok && time.Since(val.Timestamp) < 2*time.Minute {
 		return val.PID, true
 	}
 
-	if pid, found := proc.LookupTCPOwnerPID(isV6, ip, localPort); found {
+	var (
+		pid   uint32
+		found bool
+	)
+	if proto == ipProtoUDP {
+		pid, found = proc.LookupUDPOwnerPID(isV6, ip, localPort)
+	} else {
+		pid, found = proc.LookupTCPOwnerPID(isV6, ip, localPort)
+	}
+	if found {
 		e.sockMu.Lock()
-		e.sockCache[sockCacheKey{LocalIP: ip, LocalPort: localPort}] = sockCacheVal{
+		e.sockCache[sockCacheKey{Proto: proto, LocalIP: ip, LocalPort: localPort}] = sockCacheVal{
 			PID:       pid,
 			Timestamp: time.Now(),
 		}
@@ -249,6 +312,62 @@ func (e *Engine) lookupPID(isV6 bool, localIP netip.Addr, localPort uint16) (uin
 		return pid, true
 	}
 	return 0, false
+}
+
+func (e *Engine) shouldLogQUICDrop(pid uint32, dstIP netip.Addr) bool {
+	key := quicLogKey{PID: pid, DstIP: dstIP}
+	now := time.Now()
+	e.quicLogMu.Lock()
+	defer e.quicLogMu.Unlock()
+	if last, ok := e.quicLastLog[key]; ok && now.Sub(last) < 10*time.Second {
+		return false
+	}
+	e.quicLastLog[key] = now
+	return true
+}
+
+func (e *Engine) handleUDP443(pkt []byte, uinfo UDPPacketInfo, addr *windivert.Address) {
+	cfg := e.currentConfig()
+	if !cfg.ShouldBlockQUICForProxy() {
+		_, _ = e.netHandle.Send(pkt, addr)
+		return
+	}
+	if cfg.BypassPrivateIPs && IsPrivateOrSpecial(uinfo.DstIP) {
+		_, _ = e.netHandle.Send(pkt, addr)
+		return
+	}
+	pid, found := e.lookupPID(ipProtoUDP, uinfo.IsIPv6, uinfo.SrcIP, uinfo.SrcPort)
+	if !found || pid == e.selfPID {
+		_, _ = e.netHandle.Send(pkt, addr)
+		return
+	}
+
+	pinfo := e.resolver.Lookup(pid)
+	match := cfg.Match(pinfo.Name, pinfo.Path, uinfo.DstPort)
+	if match.Action == config.ActionProxy || match.Action == config.ActionBlock {
+		// Drop UDP 443 (QUIC) for proxied/blocked processes so browsers fall back immediately to TCP 443.
+		if e.shouldLogQUICDrop(pid, uinfo.DstIP) {
+			if e.store != nil {
+				e.store.RecordEvent(telemetry.ConnRecord{
+					PID:        pid,
+					ProcName:   pinfo.Name,
+					ProcPath:   pinfo.Path,
+					TargetHost: uinfo.DstIP.String(),
+					TargetIP:   uinfo.DstIP.String(),
+					TargetPort: uinfo.DstPort,
+					Protocol:   "QUIC/UDP",
+					RuleName:   match.RuleName,
+					Action:     "block",
+				})
+			}
+			log.Printf("[BLOCK]  %-22s (PID %-5d) -> %s:%d [QUIC/UDP dropped -> TCP fallback] [%s]",
+				pinfo.Name, pid, uinfo.DstIP.String(), uinfo.DstPort, match.RuleName)
+		}
+		return
+	}
+
+	// Direct processes (e.g., Edge) pass through untouched and keep native HTTP/3 (QUIC).
+	_, _ = e.netHandle.Send(pkt, addr)
 }
 
 func (e *Engine) runNetworkLoop() {
@@ -264,6 +383,10 @@ func (e *Engine) runNetworkLoop() {
 		pkt := buf[:n]
 		info, ok := ParseTCPPacket(pkt)
 		if !ok {
+			if uinfo, isUDP := ParseUDPPacket(pkt); isUDP && uinfo.DstPort == 443 {
+				e.handleUDP443(pkt, uinfo, &addr)
+				continue
+			}
 			_, _ = e.netHandle.Send(pkt, &addr)
 			continue
 		}
@@ -319,7 +442,7 @@ func (e *Engine) runNetworkLoop() {
 			continue
 		}
 
-		pid, found := e.lookupPID(info.IsIPv6, info.SrcIP, info.SrcPort)
+		pid, found := e.lookupPID(ipProtoTCP, info.IsIPv6, info.SrcIP, info.SrcPort)
 		if !found || pid == e.selfPID {
 			_, _ = e.netHandle.Send(pkt, &addr)
 			continue
@@ -537,6 +660,13 @@ func (e *Engine) runSweeper(ctx context.Context) {
 				}
 			}
 			e.sockMu.Unlock()
+			e.quicLogMu.Lock()
+			for k, t := range e.quicLastLog {
+				if now.Sub(t) > time.Minute {
+					delete(e.quicLastLog, k)
+				}
+			}
+			e.quicLogMu.Unlock()
 		}
 	}
 }

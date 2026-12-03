@@ -14,6 +14,8 @@
 - **纯进程级分流，零虚拟网卡、不改系统 DNS**：仅在内核态拦截命中规则进程的出站 TCP 流量；入站下载流量、本地回环 (`127.0.0.1`)、局域网私有 IP 及未命中进程全部零介入。
 - **WinDivert 2.2 `streamdump` 地址翻转 NAT**：直接复用 Windows 原生 TCP 协议栈，支持 IPv4 / IPv6，无需用户态 lwIP/gVisor 协议栈开销。
 - **内置 TLS SNI & HTTP Host 域名嗅探**：自动从首包无损提取明文域名，通过 SOCKS5 (`ATYP=0x03`) 或 HTTP CONNECT 交给上游代理做远程 DNS 解析，规避本地 DNS 污染。
+- **系统代理接管模式（零轮询守卫）**：可选在引擎运行时自动关闭 Windows 系统代理，并通过 `RegNotifyChangeKeyValue` 实时防止上游代理客户端重启时重新勾回；停止或退出时可自动还原原状态，便于将多浏览器与桌面软件的分流 100% 收口在 Mini-Proxifier 规则表内。
+- **代理进程 UDP 443（QUIC）自动阻断**：针对命中代理/阻断规则的进程自动丢弃 UDP 443，迫使 Chrome / Electron 瞬间回退 TCP 443 走代理与 SNI 分流；直连进程（如 Edge）零介入，完整保留原生 HTTP/3 加速。
 - **Proxifier 风格原生桌面 GUI + 系统托盘**：
   - **实时连接监控与 60s 流量折线图**：按进程/PID 实时追踪域名、匹配规则、代理通道、上传/下载字节与连接耗时，点击连接可一键创建规则；
   - **可视化分流规则（保存即热重载）**：支持规则启用开关、优先级排序、`Default` 兜底策略，以及**本机运行中进程选择器**；
@@ -96,6 +98,7 @@ mini-proxifier/
 │   ├── proc/                 # Win32 进程名/路径解析、TCP 表兜底、运行中进程扫描与提权
 │   ├── server/               # 本地 loopback HTTP REST API + SSE 实时推送服务
 │   ├── sniff/                # TLS ClientHello SNI & HTTP Host 无损嗅探
+│   ├── sysproxy/             # Windows 系统代理读写、WinINet 刷新与注册表守卫
 │   ├── telemetry/            # 实时连接表、60s 流量速率采样器与日志环形缓冲
 │   ├── tray/                 # 纯 Go Win32 系统托盘、Per-Monitor V2 DPI 与图标渲染
 │   ├── ui/                   # go:embed 嵌入式前端资源包装

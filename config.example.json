@@ -5,6 +5,9 @@
   "sniff_timeout_ms": 250,
   "log_level": "info",
   "close_to_tray": true,
+  "disable_system_proxy": false,
+  "restore_system_proxy_on_stop": true,
+  "block_quic_for_proxy": true,
   "proxies": {
     "local_socks5": {
       "type": "socks5",

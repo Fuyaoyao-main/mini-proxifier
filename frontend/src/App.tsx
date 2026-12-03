@@ -26,13 +26,16 @@ import { SettingsView } from './components/SettingsView';
 type NavTab = 'connections' | 'rules' | 'proxies' | 'logs' | 'settings';
 
 const emptyStatus: AppStatus = {
-  version: '0.2.0',
+  version: '0.3.0',
   pid: 0,
   is_admin: false,
   engine_running: false,
   config_path: '',
   log_path: '',
   windivert_ready: false,
+  sys_proxy_enabled: false,
+  sys_proxy_guard_active: false,
+  sys_proxy_suppressed: 0,
   summary: {
     active_conns: 0,
     total_proxied: 0,
@@ -275,7 +278,13 @@ export const App: React.FC = () => {
             <span className="speed-down">↓ {formatRate(status.summary.current_rx_bps)}</span>
           </div>
           <div className="rail-hint">
-            {config?.close_to_tray === false ? '关闭窗口将直接退出' : '关闭窗口自动隐藏至托盘'}
+            {status.sys_proxy_guard_active
+              ? '系统代理已接管压制'
+              : status.sys_proxy_enabled
+              ? '系统代理开启中（可于设置接管）'
+              : config?.close_to_tray === false
+              ? '关闭窗口将直接退出'
+              : '关闭窗口自动隐藏至托盘'}
           </div>
         </div>
       </aside>

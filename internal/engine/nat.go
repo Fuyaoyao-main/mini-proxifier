@@ -83,6 +83,66 @@ func ParseTCPPacket(pkt []byte) (PacketInfo, bool) {
 	}
 }
 
+// UDPPacketInfo holds parsed IPv4/IPv6 + UDP header metadata.
+type UDPPacketInfo struct {
+	IsIPv6  bool
+	SrcIP   netip.Addr
+	DstIP   netip.Addr
+	SrcPort uint16
+	DstPort uint16
+}
+
+// ParseUDPPacket parses an IPv4 or IPv6 UDP packet without allocating.
+func ParseUDPPacket(pkt []byte) (UDPPacketInfo, bool) {
+	if len(pkt) < 28 {
+		return UDPPacketInfo{}, false
+	}
+	ver := pkt[0] >> 4
+	switch ver {
+	case 4:
+		ihl := int(pkt[0]&0x0F) * 4
+		if ihl < 20 || len(pkt) < ihl+8 {
+			return UDPPacketInfo{}, false
+		}
+		if pkt[9] != 17 { // IPPROTO_UDP
+			return UDPPacketInfo{}, false
+		}
+		var src4, dst4 [4]byte
+		copy(src4[:], pkt[12:16])
+		copy(dst4[:], pkt[16:20])
+		udp := pkt[ihl:]
+		return UDPPacketInfo{
+			IsIPv6:  false,
+			SrcIP:   netip.AddrFrom4(src4),
+			DstIP:   netip.AddrFrom4(dst4),
+			SrcPort: binary.BigEndian.Uint16(udp[0:2]),
+			DstPort: binary.BigEndian.Uint16(udp[2:4]),
+		}, true
+
+	case 6:
+		if len(pkt) < 48 {
+			return UDPPacketInfo{}, false
+		}
+		if pkt[6] != 17 { // NextHeader == UDP
+			return UDPPacketInfo{}, false
+		}
+		var src16, dst16 [16]byte
+		copy(src16[:], pkt[8:24])
+		copy(dst16[:], pkt[24:40])
+		udp := pkt[40:]
+		return UDPPacketInfo{
+			IsIPv6:  true,
+			SrcIP:   netip.AddrFrom16(src16),
+			DstIP:   netip.AddrFrom16(dst16),
+			SrcPort: binary.BigEndian.Uint16(udp[0:2]),
+			DstPort: binary.BigEndian.Uint16(udp[2:4]),
+		}, true
+
+	default:
+		return UDPPacketInfo{}, false
+	}
+}
+
 // ReflectForward rewrites an outbound client->remote packet into an inbound remote->localProxy packet
 // following the canonical WinDivert streamdump reflection pattern:
 //   srcIP:srcPort -> dstIP:dstPort  becomes  dstIP:srcPort -> srcIP:redirectPort

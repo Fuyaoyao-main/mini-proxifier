@@ -81,3 +81,41 @@ func TestIsPrivateOrSpecial(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUDPPacketIPv4AndIPv6(t *testing.T) {
+	// IPv4 UDP packet: 192.168.1.10:55123 -> 142.250.190.10:443
+	v4 := make([]byte, 28)
+	v4[0] = 0x45
+	v4[9] = 17 // UDP
+	copy(v4[12:16], []byte{192, 168, 1, 10})
+	copy(v4[16:20], []byte{142, 250, 190, 10})
+	binary.BigEndian.PutUint16(v4[20:22], 55123)
+	binary.BigEndian.PutUint16(v4[22:24], 443)
+
+	u4, ok := ParseUDPPacket(v4)
+	if !ok || u4.IsIPv6 || u4.SrcIP.String() != "192.168.1.10" || u4.DstIP.String() != "142.250.190.10" || u4.SrcPort != 55123 || u4.DstPort != 443 {
+		t.Fatalf("unexpected IPv4 ParseUDPPacket: %+v ok=%v", u4, ok)
+	}
+
+	// IPv6 UDP packet
+	v6 := make([]byte, 48)
+	v6[0] = 0x60
+	v6[6] = 17 // UDP
+	src6 := netip.MustParseAddr("2001:db8::1").As16()
+	dst6 := netip.MustParseAddr("2607:f8b0:4005:80b::200e").As16()
+	copy(v6[8:24], src6[:])
+	copy(v6[24:40], dst6[:])
+	binary.BigEndian.PutUint16(v6[40:42], 60000)
+	binary.BigEndian.PutUint16(v6[42:44], 443)
+
+	u6, ok := ParseUDPPacket(v6)
+	if !ok || !u6.IsIPv6 || u6.SrcPort != 60000 || u6.DstPort != 443 || u6.DstIP.String() != "2607:f8b0:4005:80b::200e" {
+		t.Fatalf("unexpected IPv6 ParseUDPPacket: %+v ok=%v", u6, ok)
+	}
+
+	// TCP packet must not parse as UDP
+	tcp := buildIPv4TCP([4]byte{10, 0, 0, 1}, [4]byte{1, 1, 1, 1}, 12345, 443, TCPFlagSYN)
+	if _, ok := ParseUDPPacket(tcp); ok {
+		t.Fatal("TCP packet unexpectedly parsed as UDP")
+	}
+}

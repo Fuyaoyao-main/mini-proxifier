@@ -12,24 +12,29 @@ import (
 	"mini-proxifier/internal/config"
 	"mini-proxifier/internal/engine"
 	"mini-proxifier/internal/proc"
+	"mini-proxifier/internal/sysproxy"
 	"mini-proxifier/internal/telemetry"
 	"mini-proxifier/internal/windivert"
 )
 
-const AppVersion = "0.2.0"
+const AppVersion = "0.3.0"
 
 type Status struct {
-	Version          string            `json:"version"`
-	PID              int               `json:"pid"`
-	IsAdmin          bool              `json:"is_admin"`
-	EngineRunning    bool              `json:"engine_running"`
-	EngineError      string            `json:"engine_error,omitempty"`
-	StartedAt        int64             `json:"started_at,omitempty"`
-	ConfigPath       string            `json:"config_path"`
-	LogPath          string            `json:"log_path"`
-	WinDivertReady   bool              `json:"windivert_ready"`
-	ActiveRedirectPt uint16            `json:"active_redirect_port,omitempty"`
-	Summary          telemetry.Summary `json:"summary"`
+	Version              string            `json:"version"`
+	PID                  int               `json:"pid"`
+	IsAdmin              bool              `json:"is_admin"`
+	EngineRunning        bool              `json:"engine_running"`
+	EngineError          string            `json:"engine_error,omitempty"`
+	StartedAt            int64             `json:"started_at,omitempty"`
+	ConfigPath           string            `json:"config_path"`
+	LogPath              string            `json:"log_path"`
+	WinDivertReady       bool              `json:"windivert_ready"`
+	ActiveRedirectPt     uint16            `json:"active_redirect_port,omitempty"`
+	SysProxyEnabled      bool              `json:"sys_proxy_enabled"`
+	SysProxyServer       string            `json:"sys_proxy_server,omitempty"`
+	SysProxyGuardActive  bool              `json:"sys_proxy_guard_active"`
+	SysProxySuppressed   int64             `json:"sys_proxy_suppressed"`
+	Summary              telemetry.Summary `json:"summary"`
 }
 
 // Manager coordinates config persistence, telemetry, and Engine start/stop/hot-reload.
@@ -141,7 +146,7 @@ func (m *Manager) StartEngine() error {
 	}
 	cfg := m.cfg.Clone()
 	ctx, cancel := context.WithCancel(context.Background())
-	eng := engine.NewWithStore(cfg, m.store)
+	eng := engine.NewWithCallbacks(cfg, m.store, m.notifyChange)
 	doneCh := make(chan struct{})
 	m.eng = eng
 	m.cancel = cancel
@@ -208,23 +213,36 @@ func (m *Manager) Status() Status {
 	lastErr := m.lastErr
 	startedAt := m.startedAt
 	activePort := m.activeRedirectPt
+	eng := m.eng
 	m.mu.RUnlock()
 
 	dllOK := fileExists(filepath.Join(m.exeDir, "WinDivert.dll"))
 	sysOK := fileExists(filepath.Join(m.exeDir, "WinDivert64.sys"))
+	spState, _ := sysproxy.Query()
+
+	guardActive := false
+	var suppressed int64
+	if eng != nil {
+		guardActive = eng.SysProxyGuardActive()
+		suppressed = eng.SysProxySuppressedCount()
+	}
 
 	return Status{
-		Version:          AppVersion,
-		PID:              os.Getpid(),
-		IsAdmin:          proc.IsAdmin(),
-		EngineRunning:    running,
-		EngineError:      lastErr,
-		StartedAt:        startedAt,
-		ConfigPath:       m.cfgPath,
-		LogPath:          m.logPath,
-		WinDivertReady:   dllOK && sysOK,
-		ActiveRedirectPt: activePort,
-		Summary:          m.store.Summary(),
+		Version:             AppVersion,
+		PID:                 os.Getpid(),
+		IsAdmin:             proc.IsAdmin(),
+		EngineRunning:       running,
+		EngineError:         lastErr,
+		StartedAt:           startedAt,
+		ConfigPath:          m.cfgPath,
+		LogPath:             m.logPath,
+		WinDivertReady:      dllOK && sysOK,
+		ActiveRedirectPt:    activePort,
+		SysProxyEnabled:     spState.Enabled,
+		SysProxyServer:      spState.Server,
+		SysProxyGuardActive: guardActive,
+		SysProxySuppressed:  suppressed,
+		Summary:             m.store.Summary(),
 	}
 }
 

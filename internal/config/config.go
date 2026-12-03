@@ -38,20 +38,31 @@ func (r Rule) IsEnabled() bool {
 }
 
 type Config struct {
-	RedirectPort     uint16                 `json:"redirect_port"`
-	BypassPrivateIPs bool                   `json:"bypass_private_ips"`
-	SniffSNI         bool                   `json:"sniff_sni"`
-	SniffTimeoutMs   int                    `json:"sniff_timeout_ms"`
-	LogLevel         string                 `json:"log_level"`
-	CloseToTray      *bool                  `json:"close_to_tray,omitempty"`
-	Proxies          map[string]ProxyConfig `json:"proxies"`
-	Rules            []Rule                 `json:"rules"`
-	DefaultAction    Action                 `json:"default_action"`
-	DefaultProxy     string                 `json:"default_proxy,omitempty"`
+	RedirectPort             uint16                 `json:"redirect_port"`
+	BypassPrivateIPs         bool                   `json:"bypass_private_ips"`
+	SniffSNI                 bool                   `json:"sniff_sni"`
+	SniffTimeoutMs           int                    `json:"sniff_timeout_ms"`
+	LogLevel                 string                 `json:"log_level"`
+	CloseToTray              *bool                  `json:"close_to_tray,omitempty"`
+	DisableSystemProxy       bool                   `json:"disable_system_proxy"`
+	RestoreSystemProxyOnStop *bool                  `json:"restore_system_proxy_on_stop,omitempty"`
+	BlockQUICForProxy        *bool                  `json:"block_quic_for_proxy,omitempty"`
+	Proxies                  map[string]ProxyConfig `json:"proxies"`
+	Rules                    []Rule                 `json:"rules"`
+	DefaultAction            Action                 `json:"default_action"`
+	DefaultProxy             string                 `json:"default_proxy,omitempty"`
 }
 
 func (c *Config) ShouldCloseToTray() bool {
 	return c.CloseToTray == nil || *c.CloseToTray
+}
+
+func (c *Config) ShouldRestoreSystemProxy() bool {
+	return c.RestoreSystemProxyOnStop == nil || *c.RestoreSystemProxyOnStop
+}
+
+func (c *Config) ShouldBlockQUICForProxy() bool {
+	return c.BlockQUICForProxy == nil || *c.BlockQUICForProxy
 }
 
 type MatchResult struct {
@@ -79,14 +90,19 @@ func Load(path string) (*Config, error) {
 // DefaultConfig returns a clean starter configuration for first-time launches.
 func DefaultConfig() *Config {
 	closeToTray := true
+	restoreSysProxy := true
+	blockQUIC := true
 	enabled := true
 	return &Config{
-		RedirectPort:     38990,
-		BypassPrivateIPs: true,
-		SniffSNI:         true,
-		SniffTimeoutMs:   250,
-		LogLevel:         "info",
-		CloseToTray:      &closeToTray,
+		RedirectPort:             38990,
+		BypassPrivateIPs:         true,
+		SniffSNI:                 true,
+		SniffTimeoutMs:           250,
+		LogLevel:                 "info",
+		CloseToTray:              &closeToTray,
+		DisableSystemProxy:       false,
+		RestoreSystemProxyOnStop: &restoreSysProxy,
+		BlockQUICForProxy:        &blockQUIC,
 		Proxies: map[string]ProxyConfig{
 			"local_socks5": {
 				Type:    "socks5",
@@ -145,6 +161,14 @@ func (c *Config) Clone() *Config {
 	if c.CloseToTray != nil {
 		v := *c.CloseToTray
 		out.CloseToTray = &v
+	}
+	if c.RestoreSystemProxyOnStop != nil {
+		v := *c.RestoreSystemProxyOnStop
+		out.RestoreSystemProxyOnStop = &v
+	}
+	if c.BlockQUICForProxy != nil {
+		v := *c.BlockQUICForProxy
+		out.BlockQUICForProxy = &v
 	}
 	out.Proxies = make(map[string]ProxyConfig, len(c.Proxies))
 	for k, v := range c.Proxies {
