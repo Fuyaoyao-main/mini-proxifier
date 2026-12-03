@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpToLine,
   Cpu,
+  GripVertical,
   Pencil,
   Plus,
   Search,
@@ -35,7 +37,12 @@ export const RulesView: React.FC<Props> = ({
   const [action, setAction] = useState<ActionType>('proxy');
   const [proxyKey, setProxyKey] = useState('');
   const [enabled, setEnabled] = useState(true);
+  const [insertPos, setInsertPos] = useState<number>(0);
   const [saving, setSaving] = useState(false);
+
+  // Drag-and-drop state
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   // Process picker state
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -61,6 +68,7 @@ export const RulesView: React.FC<Props> = ({
     setAction(proxyKeys.length > 0 ? 'proxy' : 'direct');
     setProxyKey(proxyKeys[0] || '');
     setEnabled(true);
+    setInsertPos(config.rules.length);
     setModalOpen(true);
   };
 
@@ -73,6 +81,7 @@ export const RulesView: React.FC<Props> = ({
     setAction(r.action);
     setProxyKey(r.proxy || proxyKeys[0] || '');
     setEnabled(r.enabled !== false);
+    setInsertPos(idx);
     setModalOpen(true);
   };
 
@@ -124,9 +133,12 @@ export const RulesView: React.FC<Props> = ({
 
     const nextRules = [...config.rules];
     if (editingIndex === null) {
-      nextRules.push(newRule);
+      const pos = Math.max(0, Math.min(insertPos, nextRules.length));
+      nextRules.splice(pos, 0, newRule);
     } else {
-      nextRules[editingIndex] = newRule;
+      nextRules.splice(editingIndex, 1);
+      const pos = Math.max(0, Math.min(insertPos, nextRules.length));
+      nextRules.splice(pos, 0, newRule);
     }
 
     setSaving(true);
@@ -145,13 +157,50 @@ export const RulesView: React.FC<Props> = ({
     await onSaveConfig({ ...config, rules: nextRules }, '规则状态已热更新');
   };
 
-  const moveRule = async (idx: number, delta: number) => {
-    const target = idx + delta;
-    if (target < 0 || target >= config.rules.length) return;
+  const reorderRule = async (fromIdx: number, toIdx: number, toastMsg = '规则优先级已更新') => {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= config.rules.length ||
+      toIdx >= config.rules.length
+    ) {
+      return;
+    }
     const nextRules = [...config.rules];
-    const [item] = nextRules.splice(idx, 1);
-    nextRules.splice(target, 0, item);
-    await onSaveConfig({ ...config, rules: nextRules }, '规则优先级已更新');
+    const [item] = nextRules.splice(fromIdx, 1);
+    nextRules.splice(toIdx, 0, item);
+    await onSaveConfig({ ...config, rules: nextRules }, toastMsg);
+  };
+
+  const handleDragStart = (idx: number, e: React.DragEvent<HTMLTableRowElement>) => {
+    setDragIdx(idx);
+    setDragOverIdx(idx);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(idx));
+  };
+
+  const handleDragOver = (idx: number, e: React.DragEvent<HTMLTableRowElement>) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dragOverIdx !== idx) {
+      setDragOverIdx(idx);
+    }
+  };
+
+  const handleDrop = async (targetIdx: number, e: React.DragEvent<HTMLTableRowElement>) => {
+    e.preventDefault();
+    const from = dragIdx;
+    setDragIdx(null);
+    setDragOverIdx(null);
+    if (from !== null && from !== targetIdx) {
+      await reorderRule(from, targetIdx, `已将规则移至第 #${targetIdx + 1} 位并实时生效`);
+    }
+  };
+
+  const handleDragEnd = () => {
+    setDragIdx(null);
+    setDragOverIdx(null);
   };
 
   const deleteRule = async (idx: number) => {
@@ -182,7 +231,7 @@ export const RulesView: React.FC<Props> = ({
   return (
     <div className="view-container">
       <div className="view-header">
-        <h1 className="view-title">分流规则（自上而下优先匹配）</h1>
+        <h1 className="view-title">分流规则（自上而下优先匹配 · 支持拖拽排序）</h1>
         <div className="header-controls">
           <button type="button" className="btn btn-primary" onClick={() => openCreateModal()}>
             <Plus size={15} />
@@ -201,20 +250,40 @@ export const RulesView: React.FC<Props> = ({
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 62 }}>启用</th>
-                <th style={{ width: 84 }}>顺序</th>
-                <th style={{ width: '18%' }}>规则名称</th>
-                <th style={{ width: '32%' }}>目标进程 / 路径匹配</th>
-                <th style={{ width: '11%' }}>端口</th>
-                <th style={{ width: '16%' }}>动作 / 代理通道</th>
-                <th style={{ width: 92 }}>操作</th>
+                <th style={{ width: 54 }}>启用</th>
+                <th style={{ width: 140 }}>优先级（拖拽）</th>
+                <th style={{ width: 150 }}>规则名称</th>
+                <th>目标进程 / 路径匹配</th>
+                <th style={{ width: 72 }}>端口</th>
+                <th style={{ width: 132 }}>动作 / 代理通道</th>
+                <th style={{ width: 82 }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {config.rules.map((r, idx) => {
                 const isOn = r.enabled !== false;
+                const isDragging = dragIdx === idx;
+                const isDropBefore = dragIdx !== null && dragOverIdx === idx && dragIdx > idx;
+                const isDropAfter = dragIdx !== null && dragOverIdx === idx && dragIdx < idx;
+                const rowClasses = [
+                  isOn ? '' : 'row-disabled',
+                  isDragging ? 'row-dragging' : '',
+                  isDropBefore ? 'row-drop-before' : '',
+                  isDropAfter ? 'row-drop-after' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+
                 return (
-                  <tr key={`${r.name}-${idx}`} className={isOn ? '' : 'row-disabled'}>
+                  <tr
+                    key={`${r.name}-${idx}`}
+                    className={rowClasses}
+                    draggable
+                    onDragStart={(e) => handleDragStart(idx, e)}
+                    onDragOver={(e) => handleDragOver(idx, e)}
+                    onDrop={(e) => handleDrop(idx, e)}
+                    onDragEnd={handleDragEnd}
+                  >
                     <td>
                       <label className="switch">
                         <input
@@ -226,24 +295,37 @@ export const RulesView: React.FC<Props> = ({
                       </label>
                     </td>
                     <td>
-                      <div style={{ display: 'flex', gap: 2 }}>
+                      <div className="priority-cell">
+                        <span className="drag-handle" title="按住上下拖拽调整匹配顺序">
+                          <GripVertical size={14} />
+                        </span>
+                        <span className="priority-num mono">#{idx + 1}</span>
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"
                           disabled={idx === 0}
-                          onClick={() => moveRule(idx, -1)}
+                          onClick={() => reorderRule(idx, 0, `已将「${r.name}」置顶至 #1`)}
+                          title="置顶（最高优先级）"
+                        >
+                          <ArrowUpToLine size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon"
+                          disabled={idx === 0}
+                          onClick={() => reorderRule(idx, idx - 1)}
                           title="上移优先级"
                         >
-                          <ArrowUp size={14} />
+                          <ArrowUp size={13} />
                         </button>
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"
                           disabled={idx === config.rules.length - 1}
-                          onClick={() => moveRule(idx, 1)}
+                          onClick={() => reorderRule(idx, idx + 1)}
                           title="下移优先级"
                         >
-                          <ArrowDown size={14} />
+                          <ArrowDown size={13} />
                         </button>
                       </div>
                     </td>
@@ -343,15 +425,51 @@ export const RulesView: React.FC<Props> = ({
             </div>
             <form onSubmit={handleSaveRule}>
               <div className="modal-body">
-                <div className="form-field">
-                  <label className="form-label">规则名称</label>
-                  <input
-                    className="input"
-                    required
-                    placeholder="例如：Antigravity 或 开发工具"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                  />
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label">规则名称</label>
+                    <input
+                      className="input"
+                      required
+                      placeholder="例如：Chrome 或 开发工具"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label className="form-label">
+                      {editingIndex === null ? '插入位置（匹配优先级）' : '规则位置（匹配优先级）'}
+                    </label>
+                    <select
+                      className="input"
+                      value={insertPos}
+                      onChange={(e) => setInsertPos(Number(e.target.value))}
+                    >
+                      {editingIndex === null ? (
+                        <>
+                          <option value={0}>插入到最顶部（#1 最高优先级）</option>
+                          {config.rules.map((r, i) =>
+                            i === 0 ? null : (
+                              <option key={`${r.name}-${i}`} value={i}>
+                                插入到「{r.name}」之前（#{i + 1}）
+                              </option>
+                            )
+                          )}
+                          {config.rules.length > 0 && (
+                            <option value={config.rules.length}>
+                              追加到末尾（#{config.rules.length + 1}）
+                            </option>
+                          )}
+                        </>
+                      ) : (
+                        config.rules.map((_, i) => (
+                          <option key={i} value={i}>
+                            第 #{i + 1} 位{i === 0 ? '（最高优先级）' : i === config.rules.length - 1 ? '（末尾）' : ''}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="form-field">
@@ -364,7 +482,7 @@ export const RulesView: React.FC<Props> = ({
                   </div>
                   <input
                     className="input mono"
-                    placeholder="例如：Antigravity.exe, language_server.exe, curl.exe"
+                    placeholder="例如：chrome.exe, Antigravity.exe, curl.exe"
                     value={processesText}
                     onChange={(e) => setProcessesText(e.target.value)}
                   />

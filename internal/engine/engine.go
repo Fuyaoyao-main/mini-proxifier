@@ -63,6 +63,10 @@ type Engine struct {
 	ln4        net.Listener
 	ln6        net.Listener
 	wg         sync.WaitGroup
+
+	connMu      sync.Mutex
+	stopping    bool
+	activeConns map[net.Conn]struct{}
 }
 
 func New(cfg *config.Config) *Engine {
@@ -83,6 +87,7 @@ func NewWithCallbacks(cfg *config.Config, store *telemetry.Store, onSysProxyChan
 		sysGuard:     sysproxy.NewGuard(onSysProxyChange),
 		sockCache:    make(map[sockCacheKey]sockCacheVal, 512),
 		quicLastLog:  make(map[quicLogKey]time.Time, 64),
+		activeConns:  make(map[net.Conn]struct{}, 64),
 	}
 	e.cfgPtr.Store(cfg.Clone())
 	return e
@@ -197,10 +202,10 @@ func (e *Engine) Run(ctx context.Context) error {
 	log.Printf("[RULE]  %-18s -> %s", "Default", cfg.DefaultAction)
 
 	e.wg.Add(1)
-	go e.runAcceptLoop(ln4)
+	go e.runAcceptLoop(ctx, ln4)
 	if ln6 != nil {
 		e.wg.Add(1)
-		go e.runAcceptLoop(ln6)
+		go e.runAcceptLoop(ctx, ln6)
 	}
 
 	e.wg.Add(1)
@@ -233,6 +238,40 @@ func (e *Engine) closeListeners() {
 	}
 }
 
+func (e *Engine) trackConn(c net.Conn) bool {
+	e.connMu.Lock()
+	if e.stopping {
+		e.connMu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	e.activeConns[c] = struct{}{}
+	e.connMu.Unlock()
+	return true
+}
+
+func (e *Engine) untrackConn(c net.Conn) {
+	e.connMu.Lock()
+	delete(e.activeConns, c)
+	e.connMu.Unlock()
+}
+
+func (e *Engine) closeAllActiveConns() int {
+	e.connMu.Lock()
+	e.stopping = true
+	conns := make([]net.Conn, 0, len(e.activeConns))
+	for c := range e.activeConns {
+		conns = append(conns, c)
+	}
+	clear(e.activeConns)
+	e.connMu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return len(conns)
+}
+
 func (e *Engine) shutdown() {
 	e.closeListeners()
 	if e.netHandle != nil {
@@ -242,6 +281,9 @@ func (e *Engine) shutdown() {
 	if e.sockHandle != nil {
 		_ = e.sockHandle.Shutdown(windivert.ShutdownBoth)
 		_ = e.sockHandle.Close()
+	}
+	if closed := e.closeAllActiveConns(); closed > 0 {
+		log.Printf("[STOP]  Closed %d active relayed sockets for clean shutdown.", closed)
 	}
 }
 
@@ -512,7 +554,7 @@ func (e *Engine) runNetworkLoop() {
 	}
 }
 
-func (e *Engine) runAcceptLoop(ln net.Listener) {
+func (e *Engine) runAcceptLoop(ctx context.Context, ln net.Listener) {
 	defer e.wg.Done()
 	for {
 		conn, err := ln.Accept()
@@ -525,13 +567,19 @@ func (e *Engine) runAcceptLoop(ln net.Listener) {
 		e.wg.Add(1)
 		go func(c net.Conn) {
 			defer e.wg.Done()
-			e.handleRedirectedConn(c)
+			e.handleRedirectedConn(ctx, c)
 		}(conn)
 	}
 }
 
-func (e *Engine) handleRedirectedConn(clientConn net.Conn) {
-	defer clientConn.Close()
+func (e *Engine) handleRedirectedConn(ctx context.Context, clientConn net.Conn) {
+	if !e.trackConn(clientConn) {
+		return
+	}
+	defer func() {
+		e.untrackConn(clientConn)
+		_ = clientConn.Close()
+	}()
 
 	localTCP, ok1 := clientConn.LocalAddr().(*net.TCPAddr)
 	remoteTCP, ok2 := clientConn.RemoteAddr().(*net.TCPAddr)
@@ -582,16 +630,27 @@ func (e *Engine) handleRedirectedConn(clientConn net.Conn) {
 	log.Printf("[PROXY]  %-22s (PID %-5d) -> %-42s [%s] via %s (%s)",
 		entry.ProcName, entry.PID, targetAddr, sniffTag, entry.ProxyKey, entry.Proxy.Address)
 
-	upConn, err := upstream.Dial(entry.Proxy, targetHost, entry.OrigDstPort, 12*time.Second)
+	upConn, err := upstream.DialContext(ctx, entry.Proxy, targetHost, entry.OrigDstPort, 12*time.Second)
 	if err != nil {
-		log.Printf("[ERROR]  %-22s (PID %-5d) -> %s via %s failed: %v",
-			entry.ProcName, entry.PID, targetAddr, entry.ProxyKey, err)
+		if ctx.Err() == nil {
+			log.Printf("[ERROR]  %-22s (PID %-5d) -> %s via %s failed: %v",
+				entry.ProcName, entry.PID, targetAddr, entry.ProxyKey, err)
+		}
 		if e.store != nil {
 			e.store.EndProxied(connID, err)
 		}
 		return
 	}
-	defer upConn.Close()
+	if !e.trackConn(upConn) {
+		if e.store != nil {
+			e.store.EndProxied(connID, nil)
+		}
+		return
+	}
+	defer func() {
+		e.untrackConn(upConn)
+		_ = upConn.Close()
+	}()
 
 	e.relayBidirectional(streamConn, upConn, connID)
 	if e.store != nil {

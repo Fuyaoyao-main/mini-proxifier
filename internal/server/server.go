@@ -201,7 +201,10 @@ func (s *Server) handleEngineStop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s.mgr.StopEngine()
+	if err := s.mgr.StopEngine(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, s.mgr.Status())
 }
 

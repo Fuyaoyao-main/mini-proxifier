@@ -26,7 +26,7 @@ import { SettingsView } from './components/SettingsView';
 type NavTab = 'connections' | 'rules' | 'proxies' | 'logs' | 'settings';
 
 const emptyStatus: AppStatus = {
-  version: '0.3.0',
+  version: '0.3.1',
   pid: 0,
   is_admin: false,
   engine_running: false,
@@ -109,11 +109,20 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleEngine = async () => {
+    const wasRunning = status.engine_running;
     setEngineBusy(true);
     try {
-      const next = status.engine_running ? await api.stopEngine() : await api.startEngine();
+      const next = wasRunning ? await api.stopEngine() : await api.startEngine();
       setStatus(next);
-      showToast(next.engine_running ? '透明代理接管已启动' : '透明代理接管已停止');
+      if (wasRunning) {
+        if (next.engine_running) {
+          showToast('停止接管未完全完成，请重试或使用「立即清理驱动」', true);
+        } else {
+          showToast('透明代理接管已停止并卸载驱动');
+        }
+      } else {
+        showToast(next.engine_running ? '透明代理接管已启动' : '启动未生效，请查看日志', !next.engine_running);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     } finally {

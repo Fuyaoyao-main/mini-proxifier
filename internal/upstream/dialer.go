@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -18,13 +19,24 @@ import (
 // Dial connects to targetHost:targetPort through the specified SOCKS5 or HTTP CONNECT proxy.
 // When targetHost is a domain name, it is sent as a hostname so the proxy performs remote DNS resolution.
 func Dial(proxyCfg config.ProxyConfig, targetHost string, targetPort uint16, timeout time.Duration) (net.Conn, error) {
+	return DialContext(context.Background(), proxyCfg, targetHost, targetPort, timeout)
+}
+
+// DialContext connects through the proxy while honoring ctx cancellation for instant engine shutdown.
+func DialContext(ctx context.Context, proxyCfg config.ProxyConfig, targetHost string, targetPort uint16, timeout time.Duration) (net.Conn, error) {
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
-	conn, err := net.DialTimeout("tcp", proxyCfg.Address, timeout)
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", proxyCfg.Address)
 	if err != nil {
 		return nil, fmt.Errorf("dial proxy %s: %w", proxyCfg.Address, err)
 	}
+
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
 
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	var hsErr error
@@ -40,6 +52,10 @@ func Dial(proxyCfg config.ProxyConfig, targetHost string, targetPort uint16, tim
 	if hsErr != nil {
 		_ = conn.Close()
 		return nil, hsErr
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return wrapped, nil

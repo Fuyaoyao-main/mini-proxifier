@@ -17,7 +17,7 @@ import (
 	"mini-proxifier/internal/windivert"
 )
 
-const AppVersion = "0.3.0"
+const AppVersion = "0.3.1"
 
 type Status struct {
 	Version              string            `json:"version"`
@@ -187,7 +187,7 @@ func (m *Manager) StartEngine() error {
 	return nil
 }
 
-func (m *Manager) StopEngine() {
+func (m *Manager) StopEngine() error {
 	m.mu.Lock()
 	cancel := m.cancel
 	doneCh := m.doneCh
@@ -195,16 +195,18 @@ func (m *Manager) StopEngine() {
 	m.mu.Unlock()
 
 	if !running || cancel == nil {
-		return
+		return nil
 	}
 	cancel()
 	if doneCh != nil {
 		select {
 		case <-doneCh:
-		case <-time.After(3 * time.Second):
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("停止拦截引擎超时，部分连接未能及时释放，可尝试「立即清理驱动」")
 		}
 	}
 	m.notifyChange()
+	return nil
 }
 
 func (m *Manager) Status() Status {
@@ -248,7 +250,7 @@ func (m *Manager) Status() Status {
 
 // EmergencyCleanup stops the engine and removes any lingering WinDivert driver service.
 func (m *Manager) EmergencyCleanup() string {
-	m.StopEngine()
+	_ = m.StopEngine()
 	if err := windivert.UnloadDriver(); err != nil {
 		log.Printf("[WARN]  Emergency WinDivert cleanup: %v", err)
 		return err.Error()
