@@ -45,18 +45,21 @@ func (c *PrefixConn) CloseWrite() error {
 	return nil
 }
 
+const maxSniffBytes = 8192
+
 // Peek peeks the initial client payload within timeout, attempts to extract TLS SNI or HTTP Host,
 // and returns a wrapped net.Conn that transparently replays the peeked bytes.
 func Peek(conn net.Conn, timeout time.Duration) (net.Conn, Result) {
 	if timeout <= 0 {
 		timeout = 250 * time.Millisecond
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	buf := make([]byte, 4096)
+	deadline := time.Now().Add(timeout)
+	_ = conn.SetReadDeadline(deadline)
+	buf := make([]byte, maxSniffBytes)
 	n, err := conn.Read(buf)
-	_ = conn.SetReadDeadline(time.Time{})
 
 	if n == 0 {
+		_ = conn.SetReadDeadline(time.Time{})
 		// Server-speaks-first protocol or idle connection; fall back to raw IP.
 		if err != nil {
 			var ne net.Error
@@ -67,7 +70,36 @@ func Peek(conn net.Conn, timeout time.Duration) (net.Conn, Result) {
 		return conn, Result{}
 	}
 
-	peeked := buf[:n]
+	total := n
+	if host, ok := ParseTLSSNI(buf[:total]); ok {
+		_ = conn.SetReadDeadline(time.Time{})
+		return &PrefixConn{Conn: conn, prefix: buf[:total]}, Result{Host: host, Protocol: ProtoTLS}
+	}
+
+	// Modern Chrome TLS 1.3 post-quantum (X25519MLKEM768) ClientHello records are ~1.8-2.5KB
+	// and span multiple TCP segments, often placing the SNI extension in the second segment.
+	// When the first read holds an incomplete TLS handshake record, keep reading until SNI
+	// is extracted or the complete record arrives (bounded by maxSniffBytes and deadline).
+	if total >= 5 && buf[0] == 0x16 && buf[1] == 0x03 {
+		wantLen := 5 + int(binary.BigEndian.Uint16(buf[3:5]))
+		if wantLen > maxSniffBytes {
+			wantLen = maxSniffBytes
+		}
+		for total < wantLen && err == nil && time.Now().Before(deadline) {
+			m, rerr := conn.Read(buf[total:wantLen])
+			if m > 0 {
+				total += m
+				if host, ok := ParseTLSSNI(buf[:total]); ok {
+					_ = conn.SetReadDeadline(time.Time{})
+					return &PrefixConn{Conn: conn, prefix: buf[:total]}, Result{Host: host, Protocol: ProtoTLS}
+				}
+			}
+			err = rerr
+		}
+	}
+
+	_ = conn.SetReadDeadline(time.Time{})
+	peeked := buf[:total]
 	wrapped := &PrefixConn{Conn: conn, prefix: peeked}
 
 	if host, ok := ParseTLSSNI(peeked); ok {

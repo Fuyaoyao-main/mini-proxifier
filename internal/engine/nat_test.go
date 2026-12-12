@@ -119,3 +119,42 @@ func TestParseUDPPacketIPv4AndIPv6(t *testing.T) {
 		t.Fatal("TCP packet unexpectedly parsed as UDP")
 	}
 }
+
+func TestParseIPv6WithExtensionHeaders(t *testing.T) {
+	// IPv6 (40B) + Hop-by-Hop ext (8B) + Destination Options ext (8B) + TCP (20B) = 76B
+	pkt := make([]byte, 76)
+	pkt[0] = 0x60
+	pkt[6] = 0 // NextHeader = Hop-by-Hop
+	src6 := netip.MustParseAddr("2001:db8::10").As16()
+	dst6 := netip.MustParseAddr("2606:4700::1111").As16()
+	copy(pkt[8:24], src6[:])
+	copy(pkt[24:40], dst6[:])
+	// Hop-by-Hop at offset 40: NextHeader=60 (DestOpts), HdrExtLen=0 (8 bytes)
+	pkt[40] = 60
+	pkt[41] = 0
+	// DestOpts at offset 48: NextHeader=6 (TCP), HdrExtLen=0 (8 bytes)
+	pkt[48] = 6
+	pkt[49] = 0
+	// TCP at offset 56
+	binary.BigEndian.PutUint16(pkt[56:58], 51000)
+	binary.BigEndian.PutUint16(pkt[58:60], 443)
+	pkt[56+13] = TCPFlagSYN
+
+	info, ok := ParseTCPPacket(pkt)
+	if !ok || !info.IsIPv6 || info.TCPOff != 56 || info.SrcPort != 51000 || info.DstPort != 443 || info.TCPFlags != TCPFlagSYN {
+		t.Fatalf("failed to parse IPv6 TCP with extension headers: %+v ok=%v", info, ok)
+	}
+
+	// Same extension chain carrying UDP:53 at offset 56 (8B UDP + 4B payload)
+	upkt := make([]byte, 68)
+	copy(upkt[:56], pkt[:56])
+	upkt[48] = 17 // NextHeader = UDP
+	binary.BigEndian.PutUint16(upkt[56:58], 52000)
+	binary.BigEndian.PutUint16(upkt[58:60], 53)
+	binary.BigEndian.PutUint16(upkt[60:62], 12)
+
+	uinfo, ok := ParseUDPPacket(upkt)
+	if !ok || !uinfo.IsIPv6 || uinfo.UDPOff != 56 || uinfo.PayloadOff != 64 || uinfo.PayloadLen != 4 || uinfo.DstPort != 53 {
+		t.Fatalf("failed to parse IPv6 UDP with extension headers: %+v ok=%v", uinfo, ok)
+	}
+}

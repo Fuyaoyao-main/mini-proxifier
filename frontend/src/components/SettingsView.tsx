@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Globe, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
-import type { AppConfig, AppStatus } from '../types';
+import type { AppConfig, AppStatus, SystemDNSMode } from '../types';
 import { api } from '../api';
 
 interface Props {
@@ -27,8 +27,20 @@ export const SettingsView: React.FC<Props> = ({
   const [disableSysProxy, setDisableSysProxy] = useState(!!config.disable_system_proxy);
   const [restoreSysProxy, setRestoreSysProxy] = useState(config.restore_system_proxy_on_stop !== false);
   const [blockQUIC, setBlockQUIC] = useState(config.block_quic_for_proxy !== false);
+  const [blockUDP, setBlockUDP] = useState(config.block_udp_for_proxy !== false);
+  const [proxyDNS, setProxyDNS] = useState(config.proxy_dns_for_proxy !== false);
+  const [dnsUpstream, setDnsUpstream] = useState(
+    config.dns_upstream || 'https://cloudflare-dns.com/dns-query'
+  );
+  const [systemDNSMode, setSystemDNSMode] = useState<SystemDNSMode>(config.system_dns_mode || 'split');
+  const [systemDNSProxy, setSystemDNSProxy] = useState(config.system_dns_proxy || '');
+  const [directDomainsText, setDirectDomainsText] = useState(
+    (config.system_dns_direct_domains || []).join(', ')
+  );
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+
+  const proxyKeys = useMemo(() => Object.keys(config.proxies || {}).sort(), [config.proxies]);
 
   useEffect(() => {
     setRedirectPort(String(config.redirect_port));
@@ -40,6 +52,12 @@ export const SettingsView: React.FC<Props> = ({
     setDisableSysProxy(!!config.disable_system_proxy);
     setRestoreSysProxy(config.restore_system_proxy_on_stop !== false);
     setBlockQUIC(config.block_quic_for_proxy !== false);
+    setBlockUDP(config.block_udp_for_proxy !== false);
+    setProxyDNS(config.proxy_dns_for_proxy !== false);
+    setDnsUpstream(config.dns_upstream || 'https://cloudflare-dns.com/dns-query');
+    setSystemDNSMode(config.system_dns_mode || 'split');
+    setSystemDNSProxy(config.system_dns_proxy || '');
+    setDirectDomainsText((config.system_dns_direct_domains || []).join(', '));
   }, [config]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -54,6 +72,15 @@ export const SettingsView: React.FC<Props> = ({
       onError('SNI 嗅探超时需在 20 到 5000 毫秒之间');
       return;
     }
+    const cleanedDNS = dnsUpstream.trim();
+    if ((proxyDNS || systemDNSMode !== 'off') && !cleanedDNS) {
+      onError('请填写有效的远程上游 DNS 地址（如 https://cloudflare-dns.com/dns-query 或 1.1.1.1:53）');
+      return;
+    }
+    const directDomains = directDomainsText
+      .split(/[,;\n\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
 
     setSaving(true);
     try {
@@ -70,6 +97,12 @@ export const SettingsView: React.FC<Props> = ({
           disable_system_proxy: disableSysProxy,
           restore_system_proxy_on_stop: restoreSysProxy,
           block_quic_for_proxy: blockQUIC,
+          block_udp_for_proxy: blockUDP,
+          proxy_dns_for_proxy: proxyDNS,
+          dns_upstream: cleanedDNS || 'https://cloudflare-dns.com/dns-query',
+          system_dns_mode: systemDNSMode,
+          system_dns_proxy: systemDNSProxy,
+          system_dns_direct_domains: directDomains.length > 0 ? directDomains : undefined,
         },
         portChanged ? '设置已保存（转发端口变更需重启引擎生效）' : '系统设置已保存并实时生效'
       );
@@ -188,6 +221,129 @@ export const SettingsView: React.FC<Props> = ({
                 <span className="switch-track" />
               </label>
             </div>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">对代理进程阻断公网 UDP（防 WebRTC 泄露）</div>
+                <div className="setting-desc">
+                  丢弃命中代理或阻断规则进程的非 DNS 公网 UDP 流量（如 WebRTC STUN/TURN 3478/19302 等端口），彻底阻止真实 IPv4/IPv6 通过 WebRTC 直连泄露；局域网内网与直连进程不受影响
+                </div>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={blockUDP}
+                  onChange={(e) => setBlockUDP(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">对代理进程接管 DNS（防 DNS 泄露）</div>
+                <div className="setting-desc">
+                  拦截命中代理规则进程的出站 UDP/TCP 53 DNS 查询（含运营商与路由器 DNS），直接经由其匹配代理以 TCP 转发至远程上游 DNS 解析并回注响应；直连进程保持本机 DNS 零介入
+                </div>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={proxyDNS}
+                  onChange={(e) => setProxyDNS(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
+
+            <div className="setting-row" style={{ opacity: proxyDNS || systemDNSMode !== 'off' ? 1 : 0.55 }}>
+              <div className="setting-info">
+                <div className="setting-name">远程上游 DNS 服务器（支持 DoH / TCP）</div>
+                <div className="setting-desc">
+                  推荐使用 <strong>https://cloudflare-dns.com/dns-query</strong>（DoH 443 端口复用长连接，可防止上游代理劫持 53 端口）；也兼容传统 TCP DNS 如 1.1.1.1:53
+                </div>
+              </div>
+              <input
+                className="input mono"
+                style={{ width: 290 }}
+                type="text"
+                disabled={!proxyDNS && systemDNSMode === 'off'}
+                placeholder="https://cloudflare-dns.com/dns-query"
+                value={dnsUpstream}
+                onChange={(e) => setDnsUpstream(e.target.value)}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">系统 DNS 服务（Windows Dnscache / svchost.exe）防泄露</div>
+                <div className="setting-desc">
+                  解决 Go / Electron / Git / SSH / Steam 等桌面进程通过系统服务解析域名导致的本地 DNS 泄露：
+                  <strong>智能分流</strong>仅放行国内常见与局域网后缀走本地 DNS，其余全部走代理远程解析；
+                  <strong>全部代理</strong>则 100% 走远程 DNS 零本地查询
+                </div>
+              </div>
+              <div className="segmented">
+                {(
+                  [
+                    ['off', '关闭'],
+                    ['split', '智能分流 (推荐)'],
+                    ['proxy_all', '全部代理'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={systemDNSMode === val ? 'active' : ''}
+                    onClick={() => setSystemDNSMode(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-row" style={{ opacity: systemDNSMode !== 'off' ? 1 : 0.55 }}>
+              <div className="setting-info">
+                <div className="setting-name">系统 DNS 代理通道</div>
+                <div className="setting-desc">
+                  接管 Windows Dnscache 查询时使用的上游代理节点（留空则自动选用默认代理或首个可用代理）
+                </div>
+              </div>
+              <select
+                className="input"
+                style={{ width: 220 }}
+                disabled={systemDNSMode === 'off'}
+                value={systemDNSProxy}
+                onChange={(e) => setSystemDNSProxy(e.target.value)}
+              >
+                <option value="">自动选择（默认代理 / 首项）</option>
+                {proxyKeys.map((k) => (
+                  <option key={k} value={k}>
+                    {k} ({config.proxies[k].address})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {systemDNSMode === 'split' && (
+              <div className="setting-row">
+                <div className="setting-info">
+                  <div className="setting-name">智能分流·国内直连豁免后缀（可选）</div>
+                  <div className="setting-desc">
+                    逗号分隔域名后缀（如 cn, qq.com, baidu.com）；留空则自动使用内置权威国内后缀表，内网与局域网主机名始终直连
+                  </div>
+                </div>
+                <input
+                  className="input mono"
+                  style={{ width: 280 }}
+                  type="text"
+                  placeholder="留空使用内置国内后缀表"
+                  value={directDomainsText}
+                  onChange={(e) => setDirectDomainsText(e.target.value)}
+                />
+              </div>
+            )}
           </section>
 
           <section className="settings-section">

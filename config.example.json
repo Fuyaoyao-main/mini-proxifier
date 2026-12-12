@@ -8,6 +8,11 @@
   "disable_system_proxy": false,
   "restore_system_proxy_on_stop": true,
   "block_quic_for_proxy": true,
+  "block_udp_for_proxy": true,
+  "proxy_dns_for_proxy": true,
+  "dns_upstream": "https://cloudflare-dns.com/dns-query",
+  "system_dns_mode": "split",
+  "system_dns_proxy": "local_socks5",
   "proxies": {
     "local_socks5": {
       "type": "socks5",

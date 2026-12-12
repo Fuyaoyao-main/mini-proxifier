@@ -1,17 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   ArrowUpToLine,
+  BookmarkPlus,
+  Check,
   Cpu,
+  Eye,
   GripVertical,
+  Layers,
   Pencil,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
-import type { ActionType, AppConfig, Rule, RunningProcess } from '../types';
+import type { ActionType, AppConfig, Rule, RuleProfile, RunningProcess, SystemDNSMode } from '../types';
 import { api } from '../api';
 
 interface Props {
@@ -21,12 +27,48 @@ interface Props {
   onSaveConfig: (cfg: AppConfig, toastMsg: string) => Promise<void>;
 }
 
+const SAFE_WINDOWS_SYSTEM_PROCS = [
+  'System',
+  'svchost.exe',
+  'lsass.exe',
+  'services.exe',
+  'MsMpEng.exe',
+  'NisSrv.exe',
+  'SecurityHealthService.exe',
+  'MoUsoCoreWorker.exe',
+  'TiWorker.exe',
+  'TrustedInstaller.exe',
+  'WaaSMedicAgent.exe',
+  'WUDFHost.exe',
+  'spoolsv.exe',
+  'SearchIndexer.exe',
+  'SearchHost.exe',
+  'nvcontainer.exe',
+  'NVDisplay.Container.exe',
+  'ipfsvc.exe',
+  'ipf_helper.exe',
+];
+
+function cloneRules(rules: Rule[]): Rule[] {
+  return (rules || []).map((r) => ({
+    ...r,
+    processes: [...(r.processes || [])],
+    ...(r.ports && r.ports.length > 0 ? { ports: [...r.ports] } : {}),
+  }));
+}
+
 export const RulesView: React.FC<Props> = ({
   config,
   initialNewRuleProc,
   onClearInitialProc,
   onSaveConfig,
 }) => {
+  // Currently viewed/edited profile tab (clicking a tab only switches the viewing page;
+  // applying it to the live engine requires clicking the explicit "确定切换并启用" button).
+  const [viewingProfileName, setViewingProfileName] = useState<string | null>(
+    config.active_profile || (config.profiles && config.profiles.length > 0 ? config.profiles[0].name : null)
+  );
+
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
 
@@ -46,34 +88,210 @@ export const RulesView: React.FC<Props> = ({
 
   // Process picker state
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerTarget, setPickerTarget] = useState<'rule' | 'whitelist'>('rule');
   const [runningProcs, setRunningProcs] = useState<RunningProcess[]>([]);
   const [pickerLoading, setPickerLoading] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
   const [pickedNames, setPickedNames] = useState<Set<string>>(new Set());
 
+  // Save profile modal state
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileName, setProfileName] = useState('');
+  const [profileDesc, setProfileDesc] = useState('');
+  const [profileBindDNS, setProfileBindDNS] = useState(true);
+
+  // Whitelist mode generator modal state
+  const [wlModalOpen, setWlModalOpen] = useState(false);
+  const [wlProfileName, setWlProfileName] = useState('严格白名单（仅国内直连）');
+  const [wlProxyKey, setWlProxyKey] = useState('');
+  const [wlBypassProcs, setWlBypassProcs] = useState('');
+  const [wlDirectProcs, setWlDirectProcs] = useState('');
+  const [wlIncludeWinCore, setWlIncludeWinCore] = useState(true);
+  const [wlSystemDNSMode, setWlSystemDNSMode] = useState<SystemDNSMode>('split');
+  const [wlAutoBackup, setWlAutoBackup] = useState(true);
+
   const proxyKeys = useMemo(() => Object.keys(config.proxies || {}).sort(), [config.proxies]);
+  const profiles = useMemo(() => config.profiles || [], [config.profiles]);
+
+  // Keep viewingProfileName valid whenever profiles list changes
+  useEffect(() => {
+    if (profiles.length === 0) {
+      if (viewingProfileName !== null) setViewingProfileName(null);
+      return;
+    }
+    if (viewingProfileName && profiles.some((p) => p.name === viewingProfileName)) {
+      return;
+    }
+    if (config.active_profile && profiles.some((p) => p.name === config.active_profile)) {
+      setViewingProfileName(config.active_profile);
+    } else {
+      setViewingProfileName(profiles[0].name);
+    }
+  }, [profiles, config.active_profile, viewingProfileName]);
+
+  const viewingProfile = useMemo(
+    () => (viewingProfileName ? profiles.find((p) => p.name === viewingProfileName) || null : null),
+    [profiles, viewingProfileName]
+  );
+
+  // If no profiles exist or we are viewing the currently active profile, edits apply live (and stay synced to the active profile).
+  const isViewingActive = !viewingProfile || viewingProfile.name === config.active_profile;
+
+  const displayedRules = isViewingActive ? config.rules : viewingProfile.rules;
+  const displayedDefaultAction = isViewingActive ? config.default_action : viewingProfile.default_action;
+  const displayedDefaultProxy = isViewingActive
+    ? config.default_proxy || ''
+    : viewingProfile.default_proxy || '';
+  const displayedSystemDNSMode: SystemDNSMode = isViewingActive
+    ? config.system_dns_mode || 'split'
+    : viewingProfile.system_dns_mode || config.system_dns_mode || 'split';
+
+  const activeIsWhitelist = config.default_action === 'proxy';
+  const displayedIsWhitelist = displayedDefaultAction === 'proxy';
+  const activeProfileLabel =
+    config.active_profile || (activeIsWhitelist ? '白名单模式' : '按需代理模式');
 
   useEffect(() => {
     if (initialNewRuleProc) {
-      openCreateModal(initialNewRuleProc);
+      // Quick rule from ConnectionsView targets the currently active profile
+      if (config.active_profile && profiles.some((p) => p.name === config.active_profile)) {
+        setViewingProfileName(config.active_profile);
+      }
+      openCreateModal(initialNewRuleProc, config.rules.length);
       onClearInitialProc();
     }
   }, [initialNewRuleProc]);
 
-  const openCreateModal = (presetProc?: string) => {
+  const commitViewedChanges = async (
+    patch: {
+      rules?: Rule[];
+      default_action?: ActionType;
+      default_proxy?: string;
+      system_dns_mode?: SystemDNSMode;
+    },
+    liveToast: string,
+    draftToast: string
+  ) => {
+    if (isViewingActive) {
+      const nextRules = patch.rules ? cloneRules(patch.rules) : cloneRules(config.rules);
+      const nextDefAction = patch.default_action ?? config.default_action;
+      const nextDefProxy =
+        nextDefAction === 'proxy'
+          ? patch.default_proxy !== undefined
+            ? patch.default_proxy
+            : config.default_proxy || proxyKeys[0] || ''
+          : '';
+      const nextSysDNS = patch.system_dns_mode ?? config.system_dns_mode;
+
+      let nextProfiles = profiles;
+      if (config.active_profile) {
+        const idx = profiles.findIndex((p) => p.name === config.active_profile);
+        if (idx >= 0) {
+          nextProfiles = profiles.map((p, i) => {
+            if (i !== idx) return p;
+            const updated: RuleProfile = {
+              ...p,
+              rules: cloneRules(nextRules),
+              default_action: nextDefAction,
+              ...(nextDefAction === 'proxy' ? { default_proxy: nextDefProxy } : {}),
+              ...(nextSysDNS ? { system_dns_mode: nextSysDNS } : {}),
+            };
+            if (nextDefAction !== 'proxy') {
+              delete updated.default_proxy;
+            }
+            return updated;
+          });
+        }
+      }
+
+      await onSaveConfig(
+        {
+          ...config,
+          rules: nextRules,
+          default_action: nextDefAction,
+          default_proxy: nextDefProxy,
+          ...(nextSysDNS ? { system_dns_mode: nextSysDNS } : {}),
+          profiles: nextProfiles,
+        },
+        liveToast
+      );
+      return;
+    }
+
+    if (!viewingProfile) return;
+    const nextRules = patch.rules ? cloneRules(patch.rules) : cloneRules(viewingProfile.rules);
+    const nextDefAction = patch.default_action ?? viewingProfile.default_action;
+    const nextDefProxy =
+      nextDefAction === 'proxy'
+        ? patch.default_proxy !== undefined
+          ? patch.default_proxy
+          : viewingProfile.default_proxy || proxyKeys[0] || ''
+        : '';
+    const nextSysDNS = patch.system_dns_mode ?? viewingProfile.system_dns_mode;
+
+    const nextProfiles = profiles.map((p) => {
+      if (p.name !== viewingProfile.name) return p;
+      const updated: RuleProfile = {
+        ...p,
+        rules: nextRules,
+        default_action: nextDefAction,
+        ...(nextDefAction === 'proxy' ? { default_proxy: nextDefProxy } : {}),
+        ...(nextSysDNS ? { system_dns_mode: nextSysDNS } : {}),
+      };
+      if (nextDefAction !== 'proxy') {
+        delete updated.default_proxy;
+      }
+      return updated;
+    });
+
+    await onSaveConfig(
+      {
+        ...config,
+        profiles: nextProfiles,
+      },
+      draftToast
+    );
+  };
+
+  const activateViewingProfile = async () => {
+    if (!viewingProfile) return;
+    setSaving(true);
+    try {
+      await onSaveConfig(
+        {
+          ...config,
+          rules: cloneRules(viewingProfile.rules),
+          default_action: viewingProfile.default_action,
+          default_proxy:
+            viewingProfile.default_action === 'proxy'
+              ? viewingProfile.default_proxy || proxyKeys[0] || ''
+              : '',
+          ...(viewingProfile.system_dns_mode ? { system_dns_mode: viewingProfile.system_dns_mode } : {}),
+          active_profile: viewingProfile.name,
+        },
+        `已切换并启用方案「${viewingProfile.name}」`
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openCreateModal = (presetProc?: string, overrideLen?: number) => {
     setEditingIndex(null);
     setName(presetProc ? presetProc.replace(/\.exe$/i, '') : '');
     setProcessesText(presetProc || '');
     setPortsText('');
-    setAction(proxyKeys.length > 0 ? 'proxy' : 'direct');
-    setProxyKey(proxyKeys[0] || '');
+    // In whitelist mode (default=proxy), new rules are usually direct-allow entries; otherwise proxy.
+    setAction(displayedIsWhitelist ? 'direct' : proxyKeys.length > 0 ? 'proxy' : 'direct');
+    setProxyKey(displayedDefaultProxy || proxyKeys[0] || '');
     setEnabled(true);
-    setInsertPos(config.rules.length);
+    setInsertPos(overrideLen !== undefined ? overrideLen : displayedRules.length);
     setModalOpen(true);
   };
 
   const openEditModal = (idx: number) => {
-    const r = config.rules[idx];
+    const r = displayedRules[idx];
+    if (!r) return;
     setEditingIndex(idx);
     setName(r.name);
     setProcessesText((r.processes || []).join(', '));
@@ -85,13 +303,15 @@ export const RulesView: React.FC<Props> = ({
     setModalOpen(true);
   };
 
-  const openProcessPicker = async () => {
+  const openProcessPicker = async (target: 'rule' | 'whitelist' = 'rule') => {
+    const sourceText = target === 'whitelist' ? wlDirectProcs : processesText;
     const current = new Set(
-      processesText
-        .split(/[,;\n]/)
+      sourceText
+        .split(/[,，;；\n]/)
         .map((s) => s.trim())
         .filter(Boolean)
     );
+    setPickerTarget(target);
     setPickedNames(current);
     setPickerQuery('');
     setPickerOpen(true);
@@ -107,18 +327,223 @@ export const RulesView: React.FC<Props> = ({
   };
 
   const applyPickedProcesses = () => {
-    setProcessesText(Array.from(pickedNames).join(', '));
+    const joined = Array.from(pickedNames).join(', ');
+    if (pickerTarget === 'whitelist') {
+      setWlDirectProcs(joined);
+    } else {
+      setProcessesText(joined);
+    }
     setPickerOpen(false);
+  };
+
+  const openSaveProfileModal = () => {
+    setProfileName(
+      viewingProfile?.name ||
+        config.active_profile ||
+        (displayedIsWhitelist ? '严格白名单（仅国内直连）' : '日常按需代理')
+    );
+    setProfileDesc(
+      viewingProfile?.description ||
+        (displayedIsWhitelist
+          ? '默认全局走代理，仅白名单内的本地代理与国内软件直连'
+          : '默认直连，仅命中规则列表的程序走代理')
+    );
+    setProfileBindDNS(true);
+    setProfileModalOpen(true);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = profileName.trim();
+    if (!trimmed) return;
+
+    const snapshot: RuleProfile = {
+      name: trimmed,
+      description: profileDesc.trim() || undefined,
+      rules: cloneRules(displayedRules),
+      default_action: displayedDefaultAction,
+      ...(displayedDefaultAction === 'proxy' ? { default_proxy: displayedDefaultProxy } : {}),
+      ...(profileBindDNS ? { system_dns_mode: displayedSystemDNSMode } : {}),
+    };
+
+    const existingIdx = profiles.findIndex((p) => p.name === trimmed);
+    const nextProfiles = [...profiles];
+    if (existingIdx >= 0) {
+      nextProfiles[existingIdx] = snapshot;
+    } else {
+      nextProfiles.push(snapshot);
+    }
+
+    const nextActiveProfile =
+      isViewingActive && !config.active_profile ? trimmed : config.active_profile;
+
+    setSaving(true);
+    try {
+      await onSaveConfig(
+        {
+          ...config,
+          active_profile: nextActiveProfile,
+          profiles: nextProfiles,
+        },
+        existingIdx >= 0 ? `已更新规则方案「${trimmed}」` : `已另存为新规则方案「${trimmed}」`
+      );
+      setViewingProfileName(trimmed);
+      setProfileModalOpen(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteProfile = async (nameToDel: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextProfiles = profiles.filter((p) => p.name !== nameToDel);
+    const nextActive = config.active_profile === nameToDel ? '' : config.active_profile;
+    await onSaveConfig(
+      {
+        ...config,
+        profiles: nextProfiles,
+        active_profile: nextActive,
+      },
+      `已删除规则方案「${nameToDel}」`
+    );
+    if (viewingProfileName === nameToDel) {
+      setViewingProfileName(nextActive || nextProfiles[0]?.name || null);
+    }
+  };
+
+  const openWhitelistWizard = () => {
+    const bypassSet = new Set<string>(['nano.exe', 'Proxifier.exe']);
+    const directSet = new Set<string>();
+    for (const r of config.rules) {
+      if (r.action !== 'direct' || r.enabled === false) continue;
+      if (/bypass|proxy|local/i.test(r.name)) {
+        (r.processes || []).forEach((p) => bypassSet.add(p));
+      } else {
+        (r.processes || []).forEach((p) => directSet.add(p));
+      }
+    }
+    if (directSet.size === 0) {
+      directSet.add('msedge.exe');
+      directSet.add('msedge_proxy.exe');
+      directSet.add('msedge_pwa_launcher.exe');
+    }
+    setWlProfileName('严格白名单（仅国内直连）');
+    setWlProxyKey(config.default_proxy || config.system_dns_proxy || proxyKeys[0] || '');
+    setWlBypassProcs(Array.from(bypassSet).join(', '));
+    setWlDirectProcs(Array.from(directSet).join(', '));
+    setWlIncludeWinCore(true);
+    setWlSystemDNSMode(config.system_dns_mode || 'split');
+    setWlAutoBackup(!config.active_profile || !profiles.some((p) => p.name === config.active_profile));
+    setWlModalOpen(true);
+  };
+
+  const submitWhitelistWizard = async (activateImmediately: boolean) => {
+    if (!wlProxyKey) return;
+    const parseList = (raw: string) =>
+      Array.from(
+        new Set(
+          raw
+            .split(/[,，;；\n]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      );
+
+    const bypassList = parseList(wlBypassProcs);
+    const directList = parseList(wlDirectProcs);
+    const newRules: Rule[] = [];
+    if (bypassList.length > 0) {
+      newRules.push({
+        name: 'BypassLocalProxies',
+        enabled: true,
+        processes: bypassList,
+        action: 'direct',
+      });
+    }
+    if (wlIncludeWinCore) {
+      newRules.push({
+        name: 'WindowsCoreSystem',
+        enabled: true,
+        processes: [...SAFE_WINDOWS_SYSTEM_PROCS],
+        action: 'direct',
+      });
+    }
+    if (directList.length > 0) {
+      newRules.push({
+        name: 'DomesticDirectWhitelist',
+        enabled: true,
+        processes: directList,
+        action: 'direct',
+      });
+    }
+
+    const nextProfiles = [...profiles];
+    if (wlAutoBackup && config.rules.length > 0) {
+      const backupName = config.active_profile || '日常按需代理';
+      if (!nextProfiles.some((p) => p.name === backupName)) {
+        nextProfiles.push({
+          name: backupName,
+          description: '自动备份：切换白名单模式前的规则快照',
+          rules: cloneRules(config.rules),
+          default_action: config.default_action,
+          ...(config.default_action === 'proxy' ? { default_proxy: config.default_proxy } : {}),
+          system_dns_mode: config.system_dns_mode || 'split',
+        });
+      }
+    }
+
+    const targetName = wlProfileName.trim() || '严格白名单（仅国内直连）';
+    const wlProfile: RuleProfile = {
+      name: targetName,
+      description: '白名单模式：默认全部程序走代理，仅放行本地代理客户端与指定国内直连程序',
+      rules: newRules,
+      default_action: 'proxy',
+      default_proxy: wlProxyKey,
+      system_dns_mode: wlSystemDNSMode,
+    };
+    const existIdx = nextProfiles.findIndex((p) => p.name === targetName);
+    if (existIdx >= 0) nextProfiles[existIdx] = wlProfile;
+    else nextProfiles.push(wlProfile);
+
+    setSaving(true);
+    try {
+      if (activateImmediately) {
+        await onSaveConfig(
+          {
+            ...config,
+            rules: cloneRules(newRules),
+            default_action: 'proxy',
+            default_proxy: wlProxyKey,
+            system_dns_mode: wlSystemDNSMode,
+            active_profile: targetName,
+            profiles: nextProfiles,
+          },
+          `已保存并切换至白名单方案「${targetName}」`
+        );
+      } else {
+        await onSaveConfig(
+          {
+            ...config,
+            profiles: nextProfiles,
+          },
+          `已生成白名单方案「${targetName}」，可在页面中检查修改后再点击「确定切换并启用」`
+        );
+      }
+      setViewingProfileName(targetName);
+      setWlModalOpen(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
     const procs = processesText
-      .split(/[,;\n]/)
+      .split(/[,，;；\n]/)
       .map((s) => s.trim())
       .filter(Boolean);
     const ports = portsText
-      .split(/[,;\s]/)
+      .split(/[,，;；\s]/)
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
 
@@ -131,7 +556,7 @@ export const RulesView: React.FC<Props> = ({
       ...(action === 'proxy' ? { proxy: proxyKey } : {}),
     };
 
-    const nextRules = [...config.rules];
+    const nextRules = cloneRules(displayedRules);
     if (editingIndex === null) {
       const pos = Math.max(0, Math.min(insertPos, nextRules.length));
       nextRules.splice(pos, 0, newRule);
@@ -143,7 +568,11 @@ export const RulesView: React.FC<Props> = ({
 
     setSaving(true);
     try {
-      await onSaveConfig({ ...config, rules: nextRules }, '分流规则已保存并实时生效');
+      await commitViewedChanges(
+        { rules: nextRules },
+        '分流规则已保存并实时生效',
+        `已保存至方案「${viewingProfile?.name}」（尚未切换生效）`
+      );
       setModalOpen(false);
     } finally {
       setSaving(false);
@@ -151,10 +580,14 @@ export const RulesView: React.FC<Props> = ({
   };
 
   const toggleRuleEnabled = async (idx: number) => {
-    const nextRules = config.rules.map((r, i) =>
+    const nextRules = displayedRules.map((r, i) =>
       i === idx ? { ...r, enabled: r.enabled === false ? true : false } : r
     );
-    await onSaveConfig({ ...config, rules: nextRules }, '规则状态已热更新');
+    await commitViewedChanges(
+      { rules: nextRules },
+      '规则状态已热更新',
+      `已更新方案「${viewingProfile?.name}」中的规则状态（尚未切换生效）`
+    );
   };
 
   const reorderRule = async (fromIdx: number, toIdx: number, toastMsg = '规则优先级已更新') => {
@@ -162,15 +595,19 @@ export const RulesView: React.FC<Props> = ({
       fromIdx === toIdx ||
       fromIdx < 0 ||
       toIdx < 0 ||
-      fromIdx >= config.rules.length ||
-      toIdx >= config.rules.length
+      fromIdx >= displayedRules.length ||
+      toIdx >= displayedRules.length
     ) {
       return;
     }
-    const nextRules = [...config.rules];
+    const nextRules = cloneRules(displayedRules);
     const [item] = nextRules.splice(fromIdx, 1);
     nextRules.splice(toIdx, 0, item);
-    await onSaveConfig({ ...config, rules: nextRules }, toastMsg);
+    await commitViewedChanges(
+      { rules: nextRules },
+      toastMsg,
+      `已调整方案「${viewingProfile?.name}」中的规则顺序（尚未切换生效）`
+    );
   };
 
   const handleDragStart = (idx: number, e: React.DragEvent<HTMLTableRowElement>) => {
@@ -204,19 +641,24 @@ export const RulesView: React.FC<Props> = ({
   };
 
   const deleteRule = async (idx: number) => {
-    const nextRules = config.rules.filter((_, i) => i !== idx);
-    await onSaveConfig({ ...config, rules: nextRules }, '规则已删除并生效');
+    const nextRules = displayedRules.filter((_, i) => i !== idx);
+    await commitViewedChanges(
+      { rules: nextRules },
+      '规则已删除并生效',
+      `已从方案「${viewingProfile?.name}」中删除规则（尚未切换生效）`
+    );
   };
 
   const updateDefaultAction = async (nextAction: ActionType, nextProxy?: string) => {
-    const chosenProxy = nextAction === 'proxy' ? nextProxy || config.default_proxy || proxyKeys[0] || '' : '';
-    await onSaveConfig(
+    const chosenProxy =
+      nextAction === 'proxy' ? nextProxy || displayedDefaultProxy || proxyKeys[0] || '' : '';
+    await commitViewedChanges(
       {
-        ...config,
         default_action: nextAction,
         default_proxy: chosenProxy,
       },
-      '默认兜底策略已更新'
+      '默认兜底策略已更新并生效',
+      `已更新方案「${viewingProfile?.name}」的默认兜底策略（尚未切换生效）`
     );
   };
 
@@ -233,6 +675,20 @@ export const RulesView: React.FC<Props> = ({
       <div className="view-header">
         <h1 className="view-title">分流规则（自上而下优先匹配 · 支持拖拽排序）</h1>
         <div className="header-controls">
+          <button
+            type="button"
+            className="btn"
+            disabled={proxyKeys.length === 0}
+            onClick={openWhitelistWizard}
+            title="新建全局代理 + 仅允许特定国内程序直连的白名单方案"
+          >
+            <ShieldCheck size={15} />
+            新建白名单方案
+          </button>
+          <button type="button" className="btn" onClick={openSaveProfileModal}>
+            <BookmarkPlus size={15} />
+            另存为方案
+          </button>
           <button type="button" className="btn btn-primary" onClick={() => openCreateModal()}>
             <Plus size={15} />
             新增规则
@@ -240,8 +696,93 @@ export const RulesView: React.FC<Props> = ({
         </div>
       </div>
 
+      <div className="profile-bar">
+        <div className="profile-chips">
+          {profiles.length === 0 ? (
+            <span style={{ fontSize: 'var(--text-compact)', color: 'var(--text-muted)' }}>
+              尚未保存预设方案，点击右上角「另存为方案」或「新建白名单方案」快速建立多套规则
+            </span>
+          ) : (
+            profiles.map((prof) => {
+              const isActive = config.active_profile === prof.name;
+              const isViewing = viewingProfile?.name === prof.name;
+              const wl = prof.default_action === 'proxy';
+              return (
+                <button
+                  key={prof.name}
+                  type="button"
+                  className={`profile-chip ${isViewing ? 'viewing' : ''} ${isActive ? 'is-active' : ''}`}
+                  onClick={() => setViewingProfileName(prof.name)}
+                  title={`点击查看并编辑「${prof.name}」的规则（${prof.rules.length} 条）· 不会立即切换模式`}
+                >
+                  {isActive && <span className="profile-live-dot" title="当前引擎正在运行此方案" />}
+                  <span>{prof.name}</span>
+                  <span className="profile-chip-meta">
+                    {wl ? '白名单' : '按需'} · {prof.rules.length}
+                  </span>
+                  {isActive && <span className="profile-live-pill">生效中</span>}
+                  <span
+                    className="profile-chip-del"
+                    title="删除此方案"
+                    onClick={(e) => deleteProfile(prof.name, e)}
+                  >
+                    <X size={11} />
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {isViewingActive && (
+          <span className={`profile-mode-badge ${activeIsWhitelist ? 'whitelist' : 'blacklist'}`}>
+            <Layers size={13} />
+            生效中 · {activeIsWhitelist ? '白名单模式（仅指定程序直连）' : '按需代理模式（默认直连）'}
+          </span>
+        )}
+      </div>
+
+      {!isViewingActive && viewingProfile && (
+        <div className="profile-preview-banner">
+          <div className="profile-preview-info">
+            <div className="profile-preview-title">
+              <Eye size={15} />
+              <strong>正在预览 / 编辑「{viewingProfile.name}」（尚未切换生效）</strong>
+              <span className={`profile-mode-badge ${displayedIsWhitelist ? 'whitelist' : 'blacklist'}`}>
+                {displayedIsWhitelist
+                  ? `白名单模式 · 默认走 ${displayedDefaultProxy || '代理'}`
+                  : '按需代理模式 · 默认直连'}
+              </span>
+            </div>
+            <div className="profile-preview-sub">
+              当前引擎仍在运行「{activeProfileLabel}」。下方所有新增、编辑、删改与排序仅保存到此方案，修改确认无误后点击右侧按钮再切换生效。
+            </div>
+          </div>
+          <div className="profile-preview-actions">
+            {config.active_profile && profiles.some((p) => p.name === config.active_profile) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setViewingProfileName(config.active_profile || null)}
+              >
+                返回生效中
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={activateViewingProfile}
+            >
+              <ArrowRightLeft size={14} />
+              {saving ? '切换中...' : '确定切换并启用'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="table-scroll">
-        {config.rules.length === 0 ? (
+        {displayedRules.length === 0 ? (
           <div className="empty-state">
             <strong>暂无自定义规则</strong>
             <span>点击右上角「新增规则」为指定进程配置固定代理通道或直连白名单。</span>
@@ -252,7 +793,7 @@ export const RulesView: React.FC<Props> = ({
               <tr>
                 <th style={{ width: 54 }}>启用</th>
                 <th style={{ width: 140 }}>优先级（拖拽）</th>
-                <th style={{ width: 150 }}>规则名称</th>
+                <th style={{ width: 170 }}>规则名称</th>
                 <th>目标进程 / 路径匹配</th>
                 <th style={{ width: 72 }}>端口</th>
                 <th style={{ width: 132 }}>动作 / 代理通道</th>
@@ -260,7 +801,7 @@ export const RulesView: React.FC<Props> = ({
               </tr>
             </thead>
             <tbody>
-              {config.rules.map((r, idx) => {
+              {displayedRules.map((r, idx) => {
                 const isOn = r.enabled !== false;
                 const isDragging = dragIdx === idx;
                 const isDropBefore = dragIdx !== null && dragOverIdx === idx && dragIdx > idx;
@@ -276,7 +817,7 @@ export const RulesView: React.FC<Props> = ({
 
                 return (
                   <tr
-                    key={`${r.name}-${idx}`}
+                    key={`${viewingProfile?.name || 'live'}-${r.name}-${idx}`}
                     className={rowClasses}
                     draggable
                     onDragStart={(e) => handleDragStart(idx, e)}
@@ -321,7 +862,7 @@ export const RulesView: React.FC<Props> = ({
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"
-                          disabled={idx === config.rules.length - 1}
+                          disabled={idx === displayedRules.length - 1}
                           onClick={() => reorderRule(idx, idx + 1)}
                           title="下移优先级"
                         >
@@ -375,7 +916,9 @@ export const RulesView: React.FC<Props> = ({
 
       <div className="default-rule-bar">
         <div>
-          <strong>Default（默认兜底规则）</strong>
+          <strong>
+            Default（默认兜底规则{!isViewingActive && viewingProfile ? ` · ${viewingProfile.name}` : ''}）
+          </strong>
           <span style={{ marginLeft: 10, color: 'var(--text-muted)', fontSize: 'var(--text-compact)' }}>
             所有未命中以上规则的进程将按此策略处理
           </span>
@@ -391,17 +934,17 @@ export const RulesView: React.FC<Props> = ({
                 key={val}
                 type="button"
                 disabled={val === 'proxy' && proxyKeys.length === 0}
-                className={config.default_action === val ? 'active' : ''}
+                className={displayedDefaultAction === val ? 'active' : ''}
                 onClick={() => updateDefaultAction(val)}
               >
                 {label}
               </button>
             ))}
           </div>
-          {config.default_action === 'proxy' && (
+          {displayedDefaultAction === 'proxy' && (
             <select
               className="input"
-              value={config.default_proxy || ''}
+              value={displayedDefaultProxy}
               onChange={(e) => updateDefaultAction('proxy', e.target.value)}
             >
               {proxyKeys.map((k) => (
@@ -418,7 +961,10 @@ export const RulesView: React.FC<Props> = ({
         <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>{editingIndex === null ? '新增分流规则' : '编辑分流规则'}</h3>
+              <h3>
+                {editingIndex === null ? '新增分流规则' : '编辑分流规则'}
+                {!isViewingActive && viewingProfile ? `（方案：${viewingProfile.name}）` : ''}
+              </h3>
               <button type="button" className="btn btn-ghost btn-icon" onClick={() => setModalOpen(false)}>
                 <X size={16} />
               </button>
@@ -448,23 +994,23 @@ export const RulesView: React.FC<Props> = ({
                       {editingIndex === null ? (
                         <>
                           <option value={0}>插入到最顶部（#1 最高优先级）</option>
-                          {config.rules.map((r, i) =>
+                          {displayedRules.map((r, i) =>
                             i === 0 ? null : (
                               <option key={`${r.name}-${i}`} value={i}>
                                 插入到「{r.name}」之前（#{i + 1}）
                               </option>
                             )
                           )}
-                          {config.rules.length > 0 && (
-                            <option value={config.rules.length}>
-                              追加到末尾（#{config.rules.length + 1}）
+                          {displayedRules.length > 0 && (
+                            <option value={displayedRules.length}>
+                              追加到末尾（#{displayedRules.length + 1}）
                             </option>
                           )}
                         </>
                       ) : (
-                        config.rules.map((_, i) => (
+                        displayedRules.map((_, i) => (
                           <option key={i} value={i}>
-                            第 #{i + 1} 位{i === 0 ? '（最高优先级）' : i === config.rules.length - 1 ? '（末尾）' : ''}
+                            第 #{i + 1} 位{i === 0 ? '（最高优先级）' : i === displayedRules.length - 1 ? '（末尾）' : ''}
                           </option>
                         ))
                       )}
@@ -475,14 +1021,14 @@ export const RulesView: React.FC<Props> = ({
                 <div className="form-field">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <label className="form-label">匹配进程名或路径通配符（逗号分隔，留空表示任意）</label>
-                    <button type="button" className="btn btn-sm" onClick={openProcessPicker}>
+                    <button type="button" className="btn btn-sm" onClick={() => openProcessPicker('rule')}>
                       <Cpu size={13} />
                       从运行中进程选择
                     </button>
                   </div>
                   <input
                     className="input mono"
-                    placeholder="例如：chrome.exe, Antigravity.exe, curl.exe"
+                    placeholder="例如：chrome.exe, Antigravity.exe, *d:\qq\*"
                     value={processesText}
                     onChange={(e) => setProcessesText(e.target.value)}
                   />
@@ -544,7 +1090,11 @@ export const RulesView: React.FC<Props> = ({
                   取消
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={saving}>
-                  {saving ? '保存中...' : '保存并立即生效'}
+                  {saving
+                    ? '保存中...'
+                    : isViewingActive
+                    ? '保存并立即生效'
+                    : '保存至该方案（暂不切换）'}
                 </button>
               </div>
             </form>
@@ -553,7 +1103,7 @@ export const RulesView: React.FC<Props> = ({
       )}
 
       {pickerOpen && (
-        <div className="modal-backdrop" onClick={() => setPickerOpen(false)}>
+        <div className="modal-backdrop" style={{ zIndex: 70 }} onClick={() => setPickerOpen(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h3>选择正在运行的进程</h3>
@@ -626,6 +1176,201 @@ export const RulesView: React.FC<Props> = ({
                 确认填入
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {profileModalOpen && (
+        <div className="modal-backdrop" onClick={() => setProfileModalOpen(false)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>另存当前页面规则为方案</h3>
+              <button type="button" className="btn btn-ghost btn-icon" onClick={() => setProfileModalOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <form onSubmit={handleSaveProfile}>
+              <div className="modal-body">
+                <div className="form-field">
+                  <label className="form-label">方案名称（同名方案将覆盖更新）</label>
+                  <input
+                    className="input"
+                    required
+                    placeholder="例如：日常按需代理 / 严格白名单（仅国内直连）"
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="form-label">备注说明（可选）</label>
+                  <input
+                    className="input"
+                    placeholder="简要描述该套规则的适用场景"
+                    value={profileDesc}
+                    onChange={(e) => setProfileDesc(e.target.value)}
+                  />
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 'var(--text-compact)', color: 'var(--text-secondary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={profileBindDNS}
+                    onChange={(e) => setProfileBindDNS(e.target.checked)}
+                  />
+                  同时保存系统 DNS 接管模式（{displayedSystemDNSMode}），切换方案时联动恢复
+                </label>
+                <div style={{ fontSize: 'var(--text-compact)', color: 'var(--text-muted)', background: 'var(--bg-subtle)', padding: '8px 10px', borderRadius: 'var(--radius-sm)' }}>
+                  将保存当前页面 <strong>{displayedRules.length}</strong> 条规则 + 默认兜底策略（
+                  <strong>
+                    {displayedDefaultAction === 'proxy'
+                      ? `全局代理 via ${displayedDefaultProxy}`
+                      : displayedDefaultAction === 'block'
+                      ? '阻断'
+                      : '直连'}
+                  </strong>
+                  ）至 config.json。
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn" onClick={() => setProfileModalOpen(false)}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  {saving ? '保存中...' : '保存方案'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {wlModalOpen && (
+        <div className="modal-backdrop" onClick={() => setWlModalOpen(false)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>新建白名单方案（仅允许特定程序直连）</h3>
+              <button type="button" className="btn btn-ghost btn-icon" onClick={() => setWlModalOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitWhitelistWizard(false);
+              }}
+            >
+              <div className="modal-body">
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label">方案名称</label>
+                    <input
+                      className="input"
+                      required
+                      value={wlProfileName}
+                      onChange={(e) => setWlProfileName(e.target.value)}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label className="form-label">默认全局代理通道</label>
+                    <select
+                      className="input"
+                      required
+                      value={wlProxyKey}
+                      onChange={(e) => setWlProxyKey(e.target.value)}
+                    >
+                      {proxyKeys.map((k) => (
+                        <option key={k} value={k}>
+                          {k} ({config.proxies[k].address})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label">上游本地代理客户端防回环直连（必须保留）</label>
+                  <input
+                    className="input mono"
+                    value={wlBypassProcs}
+                    onChange={(e) => setWlBypassProcs(e.target.value)}
+                    placeholder="nano.exe, Proxifier.exe"
+                  />
+                </div>
+
+                <div className="form-field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <label className="form-label">允许国内直连的白名单程序（逗号分隔，其余全部走代理）</label>
+                    <button type="button" className="btn btn-sm" onClick={() => openProcessPicker('whitelist')}>
+                      <Cpu size={13} />
+                      从运行中进程选择
+                    </button>
+                  </div>
+                  <input
+                    className="input mono"
+                    value={wlDirectProcs}
+                    onChange={(e) => setWlDirectProcs(e.target.value)}
+                    placeholder="msedge.exe, Weixin.exe, QQ.exe"
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label">联动系统 DNS 防泄露模式</label>
+                  <div className="segmented" style={{ width: 'fit-content' }}>
+                    {(
+                      [
+                        ['split', '智能分流 (保国内直连速度)'],
+                        ['proxy_all', '全部代理 (100% 零本地 DNS)'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={wlSystemDNSMode === val ? 'active' : ''}
+                        onClick={() => setWlSystemDNSMode(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 'var(--text-compact)', color: 'var(--text-secondary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={wlIncludeWinCore}
+                    onChange={(e) => setWlIncludeWinCore(e.target.checked)}
+                  />
+                  自动放行安全的 Windows 系统核心服务（System 内核 / Update / Defender / 驱动 / svchost 非 53 端口，不含 WebView2 与脚本解释器）
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 'var(--text-compact)', color: 'var(--text-secondary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={wlAutoBackup}
+                    onChange={(e) => setWlAutoBackup(e.target.checked)}
+                  />
+                  自动将当前规则备份为「日常按需代理」方案（随时可一键切回）
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn" onClick={() => setWlModalOpen(false)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={saving || !wlProxyKey}
+                  onClick={() => submitWhitelistWizard(true)}
+                >
+                  <Check size={14} />
+                  保存并立即启用
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={saving || !wlProxyKey}>
+                  <Eye size={14} />
+                  {saving ? '保存中...' : '保存并先预览编辑'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -27,10 +27,16 @@ func DialContext(ctx context.Context, proxyCfg config.ProxyConfig, targetHost st
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
-	dialer := net.Dialer{Timeout: timeout}
+	dialer := net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+	}
 	conn, err := dialer.DialContext(ctx, "tcp", proxyCfg.Address)
 	if err != nil {
 		return nil, fmt.Errorf("dial proxy %s: %w", proxyCfg.Address, err)
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
 	}
 
 	stopCancel := context.AfterFunc(ctx, func() {

@@ -1,4 +1,5 @@
 export type ActionType = 'proxy' | 'direct' | 'block';
+export type SystemDNSMode = 'off' | 'split' | 'proxy_all';
 
 export interface ProxyConfig {
   type: 'socks5' | 'http';
@@ -16,6 +17,15 @@ export interface Rule {
   proxy?: string;
 }
 
+export interface RuleProfile {
+  name: string;
+  description?: string;
+  rules: Rule[];
+  default_action: ActionType;
+  default_proxy?: string;
+  system_dns_mode?: SystemDNSMode;
+}
+
 export interface AppConfig {
   redirect_port: number;
   bypass_private_ips: boolean;
@@ -26,10 +36,18 @@ export interface AppConfig {
   disable_system_proxy?: boolean;
   restore_system_proxy_on_stop?: boolean;
   block_quic_for_proxy?: boolean;
+  block_udp_for_proxy?: boolean;
+  proxy_dns_for_proxy?: boolean;
+  dns_upstream?: string;
+  system_dns_mode?: SystemDNSMode;
+  system_dns_proxy?: string;
+  system_dns_direct_domains?: string[];
   proxies: Record<string, ProxyConfig>;
   rules: Rule[];
   default_action: ActionType;
   default_proxy?: string;
+  active_profile?: string;
+  profiles?: RuleProfile[];
 }
 
 export interface TrafficPoint {
@@ -67,6 +85,7 @@ export interface AppStatus {
   sys_proxy_server?: string;
   sys_proxy_guard_active: boolean;
   sys_proxy_suppressed: number;
+  config_version?: number;
   summary: TelemetrySummary;
 }
 

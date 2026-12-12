@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mini-proxifier/internal/config"
@@ -17,7 +18,7 @@ import (
 	"mini-proxifier/internal/windivert"
 )
 
-const AppVersion = "0.3.1"
+const AppVersion = "0.4.1"
 
 type Status struct {
 	Version              string            `json:"version"`
@@ -34,6 +35,7 @@ type Status struct {
 	SysProxyServer       string            `json:"sys_proxy_server,omitempty"`
 	SysProxyGuardActive  bool              `json:"sys_proxy_guard_active"`
 	SysProxySuppressed   int64             `json:"sys_proxy_suppressed"`
+	ConfigVersion        uint64            `json:"config_version"`
 	Summary              telemetry.Summary `json:"summary"`
 }
 
@@ -53,6 +55,7 @@ type Manager struct {
 	activeRedirectPt uint16
 	cancel           context.CancelFunc
 	doneCh           chan struct{}
+	configVersion    atomic.Uint64
 
 	onStateChange func()
 }
@@ -71,13 +74,15 @@ func NewManager(cfgPath, logPath string, store *telemetry.Store) (*Manager, erro
 	if exe, err := os.Executable(); err == nil {
 		exeDir = filepath.Dir(exe)
 	}
-	return &Manager{
+	mgr := &Manager{
 		cfgPath: cfgPath,
 		logPath: logPath,
 		exeDir:  exeDir,
 		store:   store,
 		cfg:     cfg,
-	}, nil
+	}
+	mgr.configVersion.Store(1)
+	return mgr, nil
 }
 
 func (m *Manager) SetOnStateChange(fn func()) {
@@ -124,6 +129,7 @@ func (m *Manager) SaveAndApplyConfig(newCfg *config.Config) error {
 	eng := m.eng
 	running := m.running
 	m.mu.Unlock()
+	m.configVersion.Add(1)
 
 	if running && eng != nil {
 		eng.ReloadConfig(loaded)
@@ -244,6 +250,7 @@ func (m *Manager) Status() Status {
 		SysProxyServer:      spState.Server,
 		SysProxyGuardActive: guardActive,
 		SysProxySuppressed:  suppressed,
+		ConfigVersion:       m.configVersion.Load(),
 		Summary:             m.store.Summary(),
 	}
 }

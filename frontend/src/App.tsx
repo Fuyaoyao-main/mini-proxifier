@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   GitBranch,
@@ -26,7 +26,7 @@ import { SettingsView } from './components/SettingsView';
 type NavTab = 'connections' | 'rules' | 'proxies' | 'logs' | 'settings';
 
 const emptyStatus: AppStatus = {
-  version: '0.3.1',
+  version: '0.4.1',
   pid: 0,
   is_admin: false,
   engine_running: false,
@@ -59,6 +59,7 @@ export const App: React.FC = () => {
   const [engineBusy, setEngineBusy] = useState(false);
   const [quickRuleProc, setQuickRuleProc] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+  const lastConfigVersionRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
@@ -79,7 +80,12 @@ export const App: React.FC = () => {
 
     api
       .getStatus()
-      .then(setStatus)
+      .then((st) => {
+        if (st.config_version) {
+          lastConfigVersionRef.current = st.config_version;
+        }
+        setStatus(st);
+      })
       .catch(() => {});
   }, [showToast]);
 
@@ -91,6 +97,18 @@ export const App: React.FC = () => {
         const frame = JSON.parse(ev.data) as StreamFrame;
         setStatus(frame.status);
         setConnections(frame.connections || []);
+        const ver = frame.status?.config_version || 0;
+        if (ver > 0) {
+          if (lastConfigVersionRef.current === 0) {
+            lastConfigVersionRef.current = ver;
+          } else if (ver !== lastConfigVersionRef.current) {
+            lastConfigVersionRef.current = ver;
+            api
+              .getConfig()
+              .then(setConfig)
+              .catch(() => {});
+          }
+        }
         if (frame.logs && frame.logs.length > 0) {
           setLogs((prev) => {
             const seen = new Set(prev.map((x) => x.id));
@@ -141,6 +159,9 @@ export const App: React.FC = () => {
   const handleSaveConfig = async (nextCfg: AppConfig, msg: string) => {
     try {
       const saved = await api.saveConfig(nextCfg);
+      if (lastConfigVersionRef.current > 0) {
+        lastConfigVersionRef.current += 1;
+      }
       setConfig(saved);
       showToast(msg);
     } catch (err) {

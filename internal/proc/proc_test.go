@@ -27,4 +27,16 @@ func TestResolverAndTCPTableSelf(t *testing.T) {
 	if !ok || gotPID != pid {
 		t.Fatalf("LookupTCPOwnerPID(%s) = (%d, %v), want (%d, true)", addrPort, gotPID, ok, pid)
 	}
+
+	pids := LookupTCPListenerPIDs(addrPort.Port())
+	foundSelf := false
+	for _, p := range pids {
+		if p == pid {
+			foundSelf = true
+			break
+		}
+	}
+	if !foundSelf {
+		t.Fatalf("LookupTCPListenerPIDs(%d) = %v, want it to include self PID %d", addrPort.Port(), pids, pid)
+	}
 }

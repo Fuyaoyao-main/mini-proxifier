@@ -15,6 +15,7 @@ const (
 	afInet                         = 2
 	afInet6                        = 23
 	tcpTableOwnerPIDAll            = 5
+	mibTCPStateListen              = 2
 	errInsufficientBuffer          = 122
 )
 
@@ -72,20 +73,23 @@ func (r *Resolver) Lookup(pid uint32) Info {
 	r.mu.RUnlock()
 
 	info := queryProcessInfo(pid)
-
-	r.mu.Lock()
-	r.cache[pid] = cachedProc{
-		info:      info,
-		expiresAt: now.Add(r.ttl),
-	}
-	if len(r.cache) > 2048 {
-		for k, v := range r.cache {
-			if now.After(v.expiresAt) {
-				delete(r.cache, k)
+	// Only cache resolved process names; transient OpenProcess failures on newly spawned
+	// processes must not poison the cache for 15s and cause managed apps to fail-open.
+	if info.Name != "" {
+		r.mu.Lock()
+		r.cache[pid] = cachedProc{
+			info:      info,
+			expiresAt: now.Add(r.ttl),
+		}
+		if len(r.cache) > 2048 {
+			for k, v := range r.cache {
+				if now.After(v.expiresAt) {
+					delete(r.cache, k)
+				}
 			}
 		}
+		r.mu.Unlock()
 	}
-	r.mu.Unlock()
 	return info
 }
 
@@ -128,6 +132,67 @@ func LookupTCPOwnerPID(isV6 bool, localIP netip.Addr, localPort uint16) (uint32,
 		return lookupTCP6OwnerPID(localIP, localPort)
 	}
 	return lookupTCP4OwnerPID(localIP, localPort)
+}
+
+// LookupTCPListenerPIDs returns all PIDs currently listening (TCP LISTEN state) on the given local port
+// across IPv4 and IPv6. Used to automatically bypass local upstream proxy processes and prevent loops.
+func LookupTCPListenerPIDs(port uint16) []uint32 {
+	if port == 0 {
+		return nil
+	}
+	seen := make(map[uint32]struct{}, 2)
+	var out []uint32
+	add := func(pid uint32) {
+		if pid <= 4 {
+			return
+		}
+		if _, ok := seen[pid]; !ok {
+			seen[pid] = struct{}{}
+			out = append(out, pid)
+		}
+	}
+
+	if buf, ok := getTCPTableBuffer(afInet); ok && len(buf) >= 4 {
+		count := binary.LittleEndian.Uint32(buf[0:4])
+		const rowSize = 24
+		if int(4+count*rowSize) <= len(buf) {
+			for i := uint32(0); i < count; i++ {
+				off := 4 + i*rowSize
+				state := binary.LittleEndian.Uint32(buf[off : off+4])
+				if state != mibTCPStateListen {
+					continue
+				}
+				rowPort := binary.BigEndian.Uint16(buf[off+8 : off+10])
+				if rowPort != port {
+					continue
+				}
+				pid := binary.LittleEndian.Uint32(buf[off+20 : off+24])
+				add(pid)
+			}
+		}
+	}
+
+	if buf, ok := getTCPTableBuffer(afInet6); ok && len(buf) >= 4 {
+		count := binary.LittleEndian.Uint32(buf[0:4])
+		const rowSize = 56
+		if int(4+count*rowSize) <= len(buf) {
+			for i := uint32(0); i < count; i++ {
+				off := 4 + i*rowSize
+				state := binary.LittleEndian.Uint32(buf[off+48 : off+52])
+				if state != mibTCPStateListen {
+					continue
+				}
+				rowPort := binary.BigEndian.Uint16(buf[off+20 : off+22])
+				if rowPort != port {
+					continue
+				}
+				pid := binary.LittleEndian.Uint32(buf[off+52 : off+56])
+				add(pid)
+			}
+		}
+	}
+
+	return out
 }
 
 func lookupTCP4OwnerPID(localIP netip.Addr, localPort uint16) (uint32, bool) {

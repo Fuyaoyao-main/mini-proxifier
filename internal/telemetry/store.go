@@ -379,10 +379,13 @@ func (s *Store) ClearLogs() {
 }
 
 func detectLogLevel(line string) string {
-	for _, tag := range []string{"PROXY", "ERROR", "FATAL", "WARN", "BLOCK", "DIRECT", "READY", "STOP", "RULE", "INIT"} {
+	for _, tag := range []string{"PROXY", "DNS", "ERROR", "FATAL", "WARN", "BLOCK", "DIRECT", "READY", "STOP", "RULE", "INIT"} {
 		if strings.Contains(line, fmt.Sprintf("[%s]", tag)) {
 			if tag == "FATAL" {
 				return "ERROR"
+			}
+			if tag == "DNS" {
+				return "PROXY"
 			}
 			return tag
 		}
