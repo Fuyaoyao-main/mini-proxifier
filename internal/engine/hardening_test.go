@@ -522,3 +522,168 @@ func TestTCPDNSSplitMixedLocalAndExternalOnSameConnection(t *testing.T) {
 		t.Fatalf("expected remote DoH to receive only external.example.test (never router.lan), got %v", remoteSeen)
 	}
 }
+
+type delayedNetOpenDriver struct {
+	*fakeDriver
+	eng *Engine
+}
+
+func (d *delayedNetOpenDriver) Open(filter string, layer windivert.Layer, priority int16, flags uint64) (windivert.PacketHandle, error) {
+	if layer == windivert.LayerNetwork {
+		deadline := time.Now().Add(time.Second)
+		for d.eng.getFatalErr() == nil && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return d.fakeDriver.Open(filter, layer, priority, flags)
+}
+
+func TestEngineDoesNotFireOnReadyAfterEarlyFatalLoopError(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.DisableSystemProxy = false
+	cfg.StrictDualStack = false
+	cfg.RedirectPort = 0
+	cfg.Rules = nil
+	cfg.Proxies = nil
+
+	eng := New(cfg)
+	drv := &fakeDriver{
+		sockHandle: newFakePacketHandle(),
+		netHandle:  newFakePacketHandle(),
+	}
+	drv.sockHandle.recvCh <- fakePkt{err: errors.New("early socket recv failure")}
+	eng.driver = &delayedNetOpenDriver{fakeDriver: drv, eng: eng}
+	eng.dialProbeFn = func(context.Context, string, time.Duration) error { return nil }
+	eng.listenFn = func(network, addr string) (net.Listener, error) {
+		if network == "tcp6" {
+			return nil, errors.New("mock ipv4 only")
+		}
+		return net.Listen("tcp4", "127.0.0.1:0")
+	}
+
+	readyFired := false
+	eng.SetOnReady(func(ReadyInfo) {
+		readyFired = true
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := eng.Run(ctx)
+	if err == nil || eng.getFatalErr() == nil {
+		t.Fatalf("expected early fatal error, got err=%v fatal=%v", err, eng.getFatalErr())
+	}
+	if readyFired {
+		t.Fatal("onReady fired despite an already recorded fatal loop error")
+	}
+}
+
+func TestNATMatchForwardPreservesActiveMappingForOtherDestination(t *testing.T) {
+	table := NewNATTable()
+	key := NATKey{ClientIP: netip.MustParseAddr("192.0.2.1"), ClientPort: 51000}
+	dst1 := netip.MustParseAddr("198.51.100.1")
+	dst2 := netip.MustParseAddr("198.51.100.2")
+
+	gen := table.Put(key, NATEntry{OrigDstIP: dst1, OrigDstPort: 443})
+	if _, ok := table.Claim(key, dst1); !ok {
+		t.Fatal("Claim failed")
+	}
+
+	matched, evicted := table.MatchForward(key, dst2, 443, true, false)
+	if matched || evicted {
+		t.Fatalf("expected matched=false evicted=false for SYN to other destination, got matched=%v evicted=%v", matched, evicted)
+	}
+	snap, ok := table.GetSnapshot(key)
+	if !ok || !snap.Active || snap.Gen != gen || snap.OrigDstIP != dst1 {
+		t.Fatalf("active mapping was damaged by unclassified SYN to another destination: ok=%v snap=%+v", ok, snap)
+	}
+}
+
+func TestTCPDNSStreamHotReloadRefreshesProxyAndIsolatesCache(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.DNSUpstream = "192.0.2.53:53"
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(cfg)
+
+	dialedAddrs := make(chan string, 4)
+	dialProxy := func(ctx context.Context, p config.ProxyConfig, _ string, _ uint16) (net.Conn, error) {
+		dialedAddrs <- p.Address
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			_ = b.SetDeadline(time.Now().Add(2 * time.Second))
+			var lb [2]byte
+			if _, err := io.ReadFull(b, lb[:]); err != nil {
+				return
+			}
+			q := make([]byte, binary.BigEndian.Uint16(lb[:]))
+			if _, err := io.ReadFull(b, q); err != nil {
+				return
+			}
+			resp := reviewAnswer(30)
+			copy(resp[:2], q[:2])
+			binary.BigEndian.PutUint16(lb[:], uint16(len(resp)))
+			_, _ = b.Write(append(lb[:], resp...))
+		}()
+		return a, nil
+	}
+
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	defer func() {
+		_ = client.Close()
+		_ = server.Close()
+		<-done
+	}()
+
+	entry := NATEntry{
+		ProxyKey:    "local_socks5",
+		Proxy:       cfg.Proxies["local_socks5"],
+		OrigDstPort: 53,
+	}
+	go func() {
+		defer close(done)
+		eng.serveTCPDNSStream(context.Background(), cfg, entry, server, nil, dialProxy, nil)
+	}()
+
+	exchange := func(id uint16) []byte {
+		t.Helper()
+		_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+		q := buildTestDNSQuery(id, "example.test", 1)
+		frame := binary.BigEndian.AppendUint16(nil, uint16(len(q)))
+		if _, err := client.Write(append(frame, q...)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(client, frame); err != nil {
+			t.Fatal(err)
+		}
+		resp := make([]byte, binary.BigEndian.Uint16(frame))
+		if _, err := io.ReadFull(client, resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	exchange(101)
+	firstAddr := <-dialedAddrs
+	if firstAddr != "127.0.0.1:7890" {
+		t.Fatalf("first dial addr = %q, want 127.0.0.1:7890", firstAddr)
+	}
+
+	// Hot-reload local_socks5 to a new proxy endpoint.
+	next := cfg.Clone()
+	p := next.Proxies["local_socks5"]
+	p.Address = "192.0.2.99:8888"
+	next.Proxies["local_socks5"] = p
+	if err := eng.ReloadConfig(next); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next query on the SAME persistent TCP:53 stream must dial the NEW proxy address.
+	exchange(102)
+	secondAddr := <-dialedAddrs
+	if secondAddr != "192.0.2.99:8888" {
+		t.Fatalf("post-reload dial addr = %q, want 192.0.2.99:8888", secondAddr)
+	}
+}

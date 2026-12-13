@@ -66,3 +66,39 @@ func TestSafeAsyncLoggerRotationAndClearDisk(t *testing.T) {
 	}
 	logger.Close()
 }
+
+func TestSafeAsyncLoggerRedactsConnectionErrorAndWarnTargetsByDefault(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "privacy-err.log")
+	var mem bytes.Buffer
+
+	logger := NewSafeAsyncLogger(logPath, &mem, 4096)
+	_, _ = logger.Write([]byte("[READY] engine started\n"))
+	_, _ = logger.Write([]byte("[ERROR]  curl.exe (PID 1) -> secret-err.example.test:443 via local_socks5 failed: timeout\n"))
+	_, _ = logger.Write([]byte("[WARN]  Unresolved TCP socket owner -> 198.51.100.77:443 (policy=direct)\n"))
+	_, _ = logger.Write([]byte("[WARN]  DNS proxy concurrency limit reached; dropping query secret-dns.example.test (A) from curl.exe (PID 1)\n"))
+	_, _ = logger.Write([]byte("[ERROR] Fatal engine loop error, triggering automatic shutdown: synthetic error\n"))
+	logger.Close()
+
+	// In-memory sink retains full details for live UI diagnostics.
+	if !strings.Contains(mem.String(), "secret-err.example.test") || !strings.Contains(mem.String(), "secret-dns.example.test") {
+		t.Fatalf("in-memory sink missing full diagnostic log lines: %q", mem.String())
+	}
+
+	diskBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read disk log: %v", err)
+	}
+	disk := string(diskBytes)
+	for _, forbidden := range []string{"secret-err.example.test", "198.51.100.77", "secret-dns.example.test"} {
+		if strings.Contains(disk, forbidden) {
+			t.Errorf("default disk log leaked target %q: %s", forbidden, disk)
+		}
+	}
+	if !strings.Contains(disk, "[READY] engine started") || !strings.Contains(disk, "Fatal engine loop error") {
+		t.Errorf("lifecycle/system logs missing from disk log: %s", disk)
+	}
+	if !strings.Contains(disk, "<redacted>") {
+		t.Errorf("expected redacted placeholder for connection error on disk: %s", disk)
+	}
+}

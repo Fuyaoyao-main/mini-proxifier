@@ -683,6 +683,9 @@ func (c *Config) NormalizeAndValidate() error {
 			return fmt.Errorf("system_dns_proxy %q is not defined", c.SystemDNSProxy)
 		}
 	}
+	if c.SystemDNSMode != SystemDNSOff && len(c.Proxies) == 0 {
+		return fmt.Errorf("system_dns_mode %q requires at least one defined proxy", c.SystemDNSMode)
+	}
 
 	if err := c.validateRules(c.Rules, "rule"); err != nil {
 		return err
@@ -723,6 +726,9 @@ func (c *Config) NormalizeAndValidate() error {
 			case SystemDNSOff, SystemDNSSplit, SystemDNSProxyAll:
 			default:
 				return fmt.Errorf("profile %q: invalid system_dns_mode %q", prof.Name, prof.SystemDNSMode)
+			}
+			if prof.SystemDNSMode != SystemDNSOff && len(c.Proxies) == 0 {
+				return fmt.Errorf("profile %q: system_dns_mode %q requires at least one defined proxy", prof.Name, prof.SystemDNSMode)
 			}
 		}
 	}

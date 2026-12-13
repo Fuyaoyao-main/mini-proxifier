@@ -345,7 +345,9 @@ func (t *NATTable) LookupReverse(clientIP netip.Addr, clientPort uint16, origDst
 
 // MatchForward atomically checks whether an outbound client packet belongs to an existing
 // tracked NAT flow, updating timestamps/closed state inside the lock.
-// If a new SYN arrives for a stale or mismatched entry, that stale entry is evicted and evictedStale=true.
+// If a new SYN arrives for a stale inactive/mismatched entry, that stale entry is evicted
+// and evictedStale=true. Active entries for another destination are preserved until the
+// new flow is classified.
 func (t *NATTable) MatchForward(key NATKey, dstIP netip.Addr, dstPort uint16, isPureSYN, isFinOrRst bool) (matched bool, evictedStale bool) {
 	wantDst := dstIP.Unmap()
 
@@ -364,7 +366,7 @@ func (t *NATTable) MatchForward(key NATKey, dstIP netip.Addr, dstPort uint16, is
 		}
 		return true, false
 	}
-	if isPureSYN {
+	if isPureSYN && !e.Active {
 		delete(t.entries, key)
 		return false, true
 	}

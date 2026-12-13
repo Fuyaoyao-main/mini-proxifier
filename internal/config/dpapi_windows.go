@@ -30,13 +30,12 @@ type cryptDataBlob struct {
 	pbData *byte
 }
 
-// ProtectSecret encrypts a non-empty secret using Windows DPAPI (current-user scope, no UI prompt).
+// ProtectSecret encrypts a non-empty plaintext secret using Windows DPAPI (current-user scope, no UI prompt).
+// Every non-empty input is treated as literal plaintext (including passwords starting with "dpapi:")
+// so arbitrary literal credentials always encrypt and round-trip cleanly.
 func ProtectSecret(plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
-	}
-	if strings.HasPrefix(plaintext, dpapiPrefix) {
-		return plaintext, nil
 	}
 	inBytes := []byte(plaintext)
 	inBlob := cryptDataBlob{

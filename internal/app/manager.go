@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -100,6 +101,8 @@ type Manager struct {
 	doneCh           chan struct{}
 	savedVersion     atomic.Uint64
 	appliedVersion   atomic.Uint64
+	lastDiskHash     [32]byte
+	hasDiskHash      bool
 
 	onStateChange  func()
 	onConfigChange func(*config.Config)
@@ -121,6 +124,12 @@ func NewManager(cfgPath, logPath string, store *telemetry.Store) (*Manager, erro
 		}
 	}
 
+	unlockPath, lockErr := acquireConfigPathLock(absCfg)
+	if lockErr != nil {
+		return nil, fmt.Errorf("lock config %q: %w", absCfg, lockErr)
+	}
+	defer unlockPath()
+
 	cfg, err := config.Load(absCfg)
 	if err != nil {
 		if os.IsNotExist(err) || !fileExists(absCfg) {
@@ -132,6 +141,10 @@ func NewManager(cfgPath, logPath string, store *telemetry.Store) (*Manager, erro
 			return nil, err
 		}
 	}
+	diskHash, hasHash, hashErr := readFileHash(absCfg)
+	if hashErr != nil {
+		return nil, fmt.Errorf("hash config %q: %w", absCfg, hashErr)
+	}
 	exeDir := filepath.Dir(absCfg)
 	if exe, err := os.Executable(); err == nil {
 		exeDir = filepath.Dir(exe)
@@ -142,6 +155,8 @@ func NewManager(cfgPath, logPath string, store *telemetry.Store) (*Manager, erro
 		exeDir:         exeDir,
 		store:          store,
 		cfg:            cfg,
+		lastDiskHash:   diskHash,
+		hasDiskHash:    hasHash,
 		unloadDriverFn: windivert.UnloadDriverDetailed,
 		isAdminFn:      proc.IsAdmin,
 		newEngineFn:    engine.NewWithCallbacks,
@@ -262,9 +277,40 @@ func (m *Manager) SaveAndApplyConfig(expectedVersion uint64, incoming *config.Co
 		return nil, curVer, ErrConfigVersionConflict{Expected: expectedVersion, Current: curVer}
 	}
 
+	unlockPath, lockErr := acquireConfigPathLock(m.cfgPath)
+	if lockErr != nil {
+		return nil, curVer, fmt.Errorf("lock config %q: %w", m.cfgPath, lockErr)
+	}
+	defer unlockPath()
+
+	diskHash, diskExists, hashErr := readFileHash(m.cfgPath)
+	if hashErr != nil {
+		return nil, curVer, fmt.Errorf("read config %q before save: %w", m.cfgPath, hashErr)
+	}
 	m.mu.RLock()
+	lastHash := m.lastDiskHash
+	hasLastHash := m.hasDiskHash
 	existing := m.cfg.Clone()
 	m.mu.RUnlock()
+
+	if hasLastHash && diskExists && diskHash != lastHash {
+		nextVer := m.savedVersion.Add(1)
+		if latest, loadErr := config.Load(m.cfgPath); loadErr == nil {
+			m.mu.Lock()
+			m.cfg = latest
+			m.lastDiskHash = diskHash
+			m.hasDiskHash = true
+			cfgCb := m.onConfigChange
+			m.mu.Unlock()
+			if cfgCb != nil {
+				cfgCb(latest.Clone())
+			}
+			m.notifyChange()
+		} else {
+			return nil, nextVer, fmt.Errorf("配置文件已被外部修改且无法解析: %w", loadErr)
+		}
+		return nil, nextVer, ErrConfigVersionConflict{Expected: expectedVersion, Current: nextVer}
+	}
 
 	merged := incoming.Clone()
 	if merged == nil {
@@ -279,11 +325,17 @@ func (m *Manager) SaveAndApplyConfig(expectedVersion uint64, incoming *config.Co
 	if err != nil {
 		return nil, curVer, err
 	}
+	newHash, hasNewHash, hashErr := readFileHash(m.cfgPath)
+	if hashErr != nil {
+		return nil, curVer, fmt.Errorf("hash saved config %q: %w", m.cfgPath, hashErr)
+	}
 
 	nextVer := m.savedVersion.Add(1)
 
 	m.mu.Lock()
 	m.cfg = loaded
+	m.lastDiskHash = newHash
+	m.hasDiskHash = hasNewHash
 	eng := m.eng
 	running := m.running
 	cfgCb := m.onConfigChange
@@ -295,12 +347,18 @@ func (m *Manager) SaveAndApplyConfig(expectedVersion uint64, incoming *config.Co
 
 	if running && eng != nil {
 		spErr := eng.ReloadConfig(loaded)
+		spStop := eng.LastSysProxyStopResult()
 		m.appliedVersion.Store(nextVer)
 		m.mu.Lock()
 		if spErr != nil {
 			m.lastSysProxyErr = spErr.Error()
 		} else {
 			m.lastSysProxyErr = ""
+		}
+		if !loaded.DisableSystemProxy {
+			m.lastSysProxyConf = spStop.ConflictDetail
+		} else {
+			m.lastSysProxyConf = ""
 		}
 		m.mu.Unlock()
 	} else {
@@ -381,6 +439,18 @@ func (m *Manager) StartEngine() error {
 
 	case info := <-readyCh:
 		m.mu.Lock()
+		select {
+		case <-doneCh:
+			lastErr := m.lastErr
+			m.mu.Unlock()
+			cancel()
+			if lastErr == "" {
+				lastErr = "拦截引擎在就绪提交前意外退出"
+			}
+			m.notifyChange()
+			return errors.New(lastErr)
+		default:
+		}
 		m.eng = eng
 		m.cancel = cancel
 		m.doneCh = doneCh
@@ -550,6 +620,7 @@ func (m *Manager) EmergencyCleanup() CleanupResult {
 		res.SysProxyError = spErr
 	}
 	if spConf != "" {
+		res.SysProxyRestored = false
 		res.SysProxyConflict = spConf
 	}
 
@@ -559,12 +630,9 @@ func (m *Manager) EmergencyCleanup() CleanupResult {
 		log.Printf("[WARN]  Emergency WinDivert cleanup failed: %v", drvErr)
 	}
 
-	res.OK = res.EngineStopped && res.SysProxyRestored && drvErr == nil && drvRes.Stopped && drvRes.Deleted
+	res.OK = res.EngineStopped && res.SysProxyRestored && res.SysProxyConflict == "" && drvErr == nil && drvRes.Stopped && drvRes.Deleted
 	if res.OK {
 		res.Message = "拦截引擎已停止，WinDivert 驱动服务已确认停止并注销。"
-		if res.SysProxyConflict != "" {
-			res.Message += " 注意：" + res.SysProxyConflict
-		}
 		log.Printf("[WARN]  Emergency WinDivert cleanup verified complete.")
 	} else {
 		var parts []string
@@ -572,10 +640,20 @@ func (m *Manager) EmergencyCleanup() CleanupResult {
 			parts = append(parts, "停止引擎失败: "+res.EngineStopError)
 		}
 		if !res.SysProxyRestored {
-			parts = append(parts, "恢复系统代理失败: "+res.SysProxyError)
+			if res.SysProxyError != "" {
+				parts = append(parts, "恢复系统代理失败: "+res.SysProxyError)
+			}
+			if res.SysProxyConflict != "" {
+				parts = append(parts, "未自动恢复系统代理（检测到外部冲突）: "+res.SysProxyConflict)
+			}
+			if res.SysProxyError == "" && res.SysProxyConflict == "" {
+				parts = append(parts, "系统代理未确认恢复")
+			}
 		}
 		if drvErr != nil {
 			parts = append(parts, "卸载驱动失败: "+drvErr.Error())
+		} else if !drvRes.Stopped || !drvRes.Deleted {
+			parts = append(parts, "WinDivert 驱动服务未确认完全停止并注销")
 		}
 		res.Message = joinParts(parts)
 	}
@@ -605,4 +683,15 @@ func IsVersionConflict(err error) (ErrConfigVersionConflict, bool) {
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+func readFileHash(p string) ([32]byte, bool, error) {
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return [32]byte{}, false, nil
+		}
+		return [32]byte{}, false, err
+	}
+	return sha256.Sum256(data), true, nil
 }

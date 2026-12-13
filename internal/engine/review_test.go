@@ -176,3 +176,55 @@ func TestDNSCacheNegativeSOAAndGenerationIsolation(t *testing.T) {
 		t.Error("stale pre-Clear DNS response polluted post-Clear cache")
 	}
 }
+
+func TestDoHFirstResponseAppliesHTTPCAgeAndClassIsolation(t *testing.T) {
+	q := buildTestDNSQuery(201, "example.test", 1)
+
+	// 1. Direct QueryDNSOverDoH must decrement TTL by Age on the first response (including Age > TTL clamp to 0 and huge Age).
+	for _, tc := range []struct {
+		name    string
+		ageHdr  string
+		wantTTL uint32
+	}{
+		{name: "age_29_on_ttl_30", ageHdr: "29", wantTTL: 1},
+		{name: "age_exceeds_ttl_clamps_zero", ageHdr: "45", wantTTL: 0},
+		{name: "huge_age_overflow_clamps_zero", ageHdr: "999999999999999999999999", wantTTL: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: reviewCustomTransport{fn: func(req *http.Request) (*http.Response, error) {
+				reqBody, _ := io.ReadAll(req.Body)
+				ans := reviewAnswer(30)
+				copy(ans[:2], reqBody[:2])
+				return &http.Response{
+					StatusCode: 200,
+					Header: http.Header{
+						"Content-Type": {"application/dns-message"},
+						"Age":          {tc.ageHdr},
+					},
+					Body: io.NopCloser(bytes.NewReader(ans)),
+				}, nil
+			}}}
+			resp, err := QueryDNSOverDoH(context.Background(), client, "https://resolver.test/dns-query", q, time.Second)
+			if err != nil {
+				t.Fatalf("QueryDNSOverDoH failed: %v", err)
+			}
+			gotTTL := binary.BigEndian.Uint32(resp[len(resp)-10:])
+			if gotTTL != tc.wantTTL {
+				t.Fatalf("TTL=%d, want %d (Age=%s)", gotTTL, tc.wantTTL, tc.ageHdr)
+			}
+		})
+	}
+
+	// 2. DNSCache.GetForQuery must isolate non-IN classes (e.g. CH=3) and QDCount != 1 from IN cache.
+	c := NewDNSCache()
+	c.Put("p", "example.test", 1, reviewAnswer(30))
+	if _, hit := c.GetForQuery("p", DNSQueryMeta{TxID: 1, QName: "example.test", QType: 1, QClass: 3, QDCount: 1}); hit {
+		t.Fatal("CH-class query unexpectedly hit IN-class DNS cache")
+	}
+	if _, hit := c.GetForQuery("p", DNSQueryMeta{TxID: 2, QName: "example.test", QType: 1, QClass: 1, QDCount: 2}); hit {
+		t.Fatal("multi-question query unexpectedly hit single-question DNS cache")
+	}
+	if _, hit := c.GetForQuery("p", DNSQueryMeta{TxID: 3, QName: "example.test", QType: 1, QClass: 1, QDCount: 1}); !hit {
+		t.Fatal("valid single-question IN-class query missed cache")
+	}
+}

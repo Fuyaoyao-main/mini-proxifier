@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/binary"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,15 @@ func (c *DNSCache) Generation() uint64 {
 		return 0
 	}
 	return c.gen.Load()
+}
+
+// GetForQuery returns a cached IN-class single-question response matching meta.
+// Non-IN classes (e.g. CH=3, HS=4) and multi-question queries always bypass the IN-class cache.
+func (c *DNSCache) GetForQuery(proxyKey string, meta DNSQueryMeta) ([]byte, bool) {
+	if meta.QDCount != 1 || meta.QClass != 1 {
+		return nil, false
+	}
+	return c.Get(proxyKey, meta.QName, meta.QType, meta.TxID)
 }
 
 func (c *DNSCache) Get(proxyKey, qname string, qtype, txID uint16) ([]byte, bool) {
@@ -103,12 +113,14 @@ func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype
 	if qdCount != 1 {
 		return
 	}
-	_, qEnd, ok := parseDNSName(resp, 12)
+	respQName, qEnd, ok := parseDNSName(resp, 12)
 	if !ok || qEnd+4 > len(resp) {
 		return
 	}
+	respQType := binary.BigEndian.Uint16(resp[qEnd : qEnd+2])
 	qClass := binary.BigEndian.Uint16(resp[qEnd+2 : qEnd+4])
-	if qClass != 1 { // IN
+	if qClass != 1 || respQType != qtype ||
+		!strings.EqualFold(strings.TrimSuffix(respQName, "."), strings.TrimSuffix(qname, ".")) {
 		return
 	}
 
@@ -358,4 +370,65 @@ func decrementDNSTTLs(msg []byte, elapsedSec uint32) bool {
 		binary.BigEndian.PutUint32(msg[nextOff+4:nextOff+8], ttl-elapsedSec)
 	}
 	return true
+}
+
+// applyAgeToDNSResponse returns a copy of resp whose non-OPT RR TTLs are reduced by
+// floor(age / time.Second), saturating at 0 so first-response wire replies honor RFC 8484 §5.1 Age.
+func applyAgeToDNSResponse(resp []byte, age time.Duration) []byte {
+	if age < time.Second || len(resp) < 12 {
+		return resp
+	}
+	ageSec64 := uint64(age / time.Second)
+	var ageSec uint32
+	if ageSec64 > math.MaxUint32 {
+		ageSec = math.MaxUint32
+	} else {
+		ageSec = uint32(ageSec64)
+	}
+	out := make([]byte, len(resp))
+	copy(out, resp)
+	clampDecrementDNSTTLs(out, ageSec)
+	return out
+}
+
+func clampDecrementDNSTTLs(msg []byte, elapsedSec uint32) {
+	if len(msg) < 12 || elapsedSec == 0 {
+		return
+	}
+	qd := int(binary.BigEndian.Uint16(msg[4:6]))
+	an := int(binary.BigEndian.Uint16(msg[6:8]))
+	ns := int(binary.BigEndian.Uint16(msg[8:10]))
+	ar := int(binary.BigEndian.Uint16(msg[10:12]))
+
+	off := 12
+	for i := 0; i < qd; i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+4 > len(msg) {
+			return
+		}
+		off = nextOff + 4
+	}
+
+	totalRR := an + ns + ar
+	for i := 0; i < totalRR; i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+10 > len(msg) {
+			return
+		}
+		rrType := binary.BigEndian.Uint16(msg[nextOff : nextOff+2])
+		ttl := binary.BigEndian.Uint32(msg[nextOff+4 : nextOff+8])
+		rdLen := int(binary.BigEndian.Uint16(msg[nextOff+8 : nextOff+10]))
+		off = nextOff + 10 + rdLen
+		if off > len(msg) {
+			return
+		}
+		if rrType == 41 { // OPT pseudo-RR uses TTL field for extended RCODE/flags; never modify
+			continue
+		}
+		if elapsedSec >= ttl {
+			binary.BigEndian.PutUint32(msg[nextOff+4:nextOff+8], 0)
+		} else {
+			binary.BigEndian.PutUint32(msg[nextOff+4:nextOff+8], ttl-elapsedSec)
+		}
+	}
 }

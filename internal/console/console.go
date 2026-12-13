@@ -125,20 +125,46 @@ func (l *SafeAsyncLogger) SetPersistConnectionDetails(persist bool, diagnosticUn
 	l.diagnosticUntilMs.Store(diagnosticUntilMs)
 }
 
-func (l *SafeAsyncLogger) shouldPersistToDisk(msg string) bool {
-	// Always persist lifecycle, rule summary, warning, and error lines.
-	isDetailLine := strings.Contains(msg, "[PROXY]") ||
-		strings.Contains(msg, "[DNS]") ||
-		strings.Contains(msg, "[DIRECT]") ||
-		strings.Contains(msg, "[BLOCK]")
-	if !isDetailLine {
-		return true
-	}
+func (l *SafeAsyncLogger) persistDetailsEnabled() bool {
 	if l.persistDetails.Load() {
 		return true
 	}
 	until := l.diagnosticUntilMs.Load()
 	return until > 0 && time.Now().UnixMilli() < until
+}
+
+// formatForDisk enforces default disk log privacy: per-connection traffic records are omitted
+// and per-connection error/warning lines have their target hostnames/IPs redacted unless
+// persistDetails or timed diagnostic logging is active.
+func (l *SafeAsyncLogger) formatForDisk(msg string) (string, bool) {
+	if l.persistDetailsEnabled() {
+		return msg, true
+	}
+	isDetailLine := strings.Contains(msg, "[PROXY]") ||
+		strings.Contains(msg, "[DNS]") ||
+		strings.Contains(msg, "[DIRECT]") ||
+		strings.Contains(msg, "[BLOCK]")
+	if isDetailLine {
+		return "", false
+	}
+	if strings.Contains(msg, "[ERROR]") || strings.Contains(msg, "[WARN]") {
+		nl := ""
+		if strings.HasSuffix(msg, "\r\n") {
+			nl = "\r\n"
+		} else if strings.HasSuffix(msg, "\n") {
+			nl = "\n"
+		}
+		if idx := strings.Index(msg, " -> "); idx >= 0 {
+			return msg[:idx] + " -> <redacted> (enable diagnostic log mode for target details)" + nl, true
+		}
+		if idx := strings.Index(msg, "dropping query "); idx >= 0 {
+			if fromIdx := strings.Index(msg[idx:], " from "); fromIdx >= 0 {
+				return msg[:idx] + "dropping query <redacted>" + msg[idx+fromIdx:], true
+			}
+			return msg[:idx] + "dropping query <redacted>" + nl, true
+		}
+	}
+	return msg, true
 }
 
 func (l *SafeAsyncLogger) Write(p []byte) (int, error) {
@@ -161,8 +187,10 @@ func (l *SafeAsyncLogger) loop() {
 		if l.sink != nil {
 			_, _ = io.WriteString(l.sink, msg)
 		}
-		if l.logPath != "" && l.shouldPersistToDisk(msg) {
-			l.writeDisk(msg)
+		if l.logPath != "" {
+			if diskMsg, ok := l.formatForDisk(msg); ok {
+				l.writeDisk(diskMsg)
+			}
 		}
 	}
 	l.fileMu.Lock()

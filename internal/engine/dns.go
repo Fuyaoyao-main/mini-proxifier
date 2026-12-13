@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -328,7 +330,8 @@ func (p *DoHClientPool) CloseAll() {
 	}
 }
 
-// QueryDNSOverDoH executes a single RFC 8484 DNS-over-HTTPS exchange (POST application/dns-message).
+// QueryDNSOverDoH executes a single RFC 8484 DNS-over-HTTPS exchange (POST application/dns-message)
+// and applies any HTTP Age header to the returned DNS RR TTLs per RFC 8484 §5.1.
 func QueryDNSOverDoH(
 	ctx context.Context,
 	client *http.Client,
@@ -336,8 +339,11 @@ func QueryDNSOverDoH(
 	query []byte,
 	timeout time.Duration,
 ) ([]byte, error) {
-	resp, _, err := QueryDNSOverDoHWithMeta(ctx, client, dohURL, query, timeout)
-	return resp, err
+	resp, age, err := QueryDNSOverDoHWithMeta(ctx, client, dohURL, query, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return applyAgeToDNSResponse(resp, age), nil
 }
 
 // QueryDNSOverDoHWithMeta executes a single RFC 8484 DoH POST, strictly validating HTTP status,
@@ -394,11 +400,17 @@ func QueryDNSOverDoHWithMeta(
 		return nil, 0, fmt.Errorf("invalid doh dns payload: %w", err)
 	}
 
-	// RFC 8484 §5.1: account for HTTP cache Age header when caching responses.
+	// RFC 8484 §5.1 / RFC 9111 §5.1: account for HTTP cache Age header when returning and caching responses.
+	// Clamp huge valid integers (overflowing uint32) rather than silently treating them as Age=0.
 	var age time.Duration
 	if rawAge := strings.TrimSpace(resp.Header.Get("Age")); rawAge != "" {
-		if sec, pErr := strconv.ParseUint(rawAge, 10, 32); pErr == nil {
+		if sec, pErr := strconv.ParseUint(rawAge, 10, 64); pErr == nil {
+			if sec > math.MaxUint32 {
+				sec = math.MaxUint32
+			}
 			age = time.Duration(sec) * time.Second
+		} else if errors.Is(pErr, strconv.ErrRange) {
+			age = time.Duration(math.MaxUint32) * time.Second
 		}
 	}
 

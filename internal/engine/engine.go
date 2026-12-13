@@ -378,6 +378,16 @@ func (e *Engine) getFatalErr() error {
 	return e.fatalErr
 }
 
+func (e *Engine) startupAborted(runCtx context.Context) (bool, error) {
+	if fErr := e.getFatalErr(); fErr != nil {
+		return true, fErr
+	}
+	if runCtx.Err() != nil {
+		return true, nil
+	}
+	return false, nil
+}
+
 // Run starts listeners first, opens WinDivert handles last and immediately begins draining packets,
 // activates optional system proxy guard only after packet loops are live, and performs deduplicated
 // async upstream reachability probes bound to ctx.
@@ -455,6 +465,13 @@ func (e *Engine) Run(ctx context.Context) error {
 	go e.runSocketLoop(runCtx, sockReady)
 	<-sockReady
 
+	if aborted, abortErr := e.startupAborted(runCtx); aborted {
+		runCancel(abortErr)
+		e.shutdown()
+		e.wg.Wait()
+		return abortErr
+	}
+
 	// Step 4: Open WinDivert NETWORK layer LAST and IMMEDIATELY start runNetworkLoop
 	// so outbound traffic is drained with zero startup blocking.
 	netH, err := e.driver.Open(netFilter, windivert.LayerNetwork, 0, 0)
@@ -471,10 +488,24 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.netClosed = false
 	e.netSendMu.Unlock()
 
+	if aborted, abortErr := e.startupAborted(runCtx); aborted {
+		runCancel(abortErr)
+		e.shutdown()
+		e.wg.Wait()
+		return abortErr
+	}
+
 	netReady := make(chan struct{})
 	e.wg.Add(1)
 	go e.runNetworkLoop(runCtx, netReady)
 	<-netReady
+
+	if aborted, abortErr := e.startupAborted(runCtx); aborted {
+		runCancel(abortErr)
+		e.shutdown()
+		e.wg.Wait()
+		return abortErr
+	}
 
 	// Step 5: Packet loops are now live; activate optional system proxy guard (always stop/restore on exit).
 	spErr := e.syncSystemProxy(cfg)
@@ -484,6 +515,13 @@ func (e *Engine) Run(ctx context.Context) error {
 		e.lastSysProxyStop = res
 		e.healthMu.Unlock()
 	}()
+
+	if aborted, abortErr := e.startupAborted(runCtx); aborted {
+		runCancel(abortErr)
+		e.shutdown()
+		e.wg.Wait()
+		return abortErr
+	}
 
 	spErrMsg := ""
 	if spErr != nil {
@@ -1077,6 +1115,10 @@ func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo,
 		return
 	}
 
+	// Capture DNS cache generation BEFORE reading config so a concurrent ReloadConfig
+	// (which stores new cfg before incrementing cache generation) can never pair an old
+	// config snapshot with the post-reload cache generation.
+	cacheGen := e.dnsCache.Generation()
 	cfg := e.currentConfig()
 	pid, found := e.lookupPID(ipProtoUDP, uinfo.IsIPv6, uinfo.SrcIP, uinfo.SrcPort)
 	var pinfo proc.Info
@@ -1139,7 +1181,7 @@ func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo,
 		queryCopy := make([]byte, len(rawDNS))
 		copy(queryCopy, rawDNS)
 		addrCopy := *addr
-		e.spawnProxyDNS(ctx, cfg, uinfo, queryCopy, *qmetaPtr, addrCopy, pid, pinfo, dec.Match)
+		e.spawnProxyDNS(ctx, cfg, cacheGen, uinfo, queryCopy, *qmetaPtr, addrCopy, pid, pinfo, dec.Match)
 		return
 	}
 }
@@ -1147,6 +1189,7 @@ func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo,
 func (e *Engine) spawnProxyDNS(
 	ctx context.Context,
 	cfg *config.Config,
+	cacheGen uint64,
 	uinfo UDPPacketInfo,
 	query []byte,
 	meta DNSQueryMeta,
@@ -1156,7 +1199,7 @@ func (e *Engine) spawnProxyDNS(
 	match config.MatchResult,
 ) {
 	// Fast path: serve from bounded in-memory DNS cache (with decremented remaining TTL).
-	if cachedResp, hit := e.dnsCache.Get(match.ProxyKey, meta.QName, meta.QType, meta.TxID); hit {
+	if cachedResp, hit := e.dnsCache.GetForQuery(match.ProxyKey, meta); hit {
 		if replyPkt, err := BuildUDPReplyPacket(uinfo, cachedResp); err == nil {
 			replyAddr := origAddr
 			replyAddr.SetOutbound(false)
@@ -1178,7 +1221,6 @@ func (e *Engine) spawnProxyDNS(
 		return
 	}
 
-	cacheGen := e.dnsCache.Generation()
 	proxyCfg := *match.Proxy
 	useDoH := cfg.IsDoHUpstream()
 	dohURL := cfg.EffectiveDoHURL()
@@ -1248,8 +1290,9 @@ func (e *Engine) spawnProxyDNS(
 		}
 
 		e.dnsCache.PutWithMeta(cacheGen, match.ProxyKey, meta.QName, meta.QType, resp, age)
+		wireResp := applyAgeToDNSResponse(resp, age)
 
-		replyPkt, err := BuildUDPReplyPacket(uinfo, resp)
+		replyPkt, err := BuildUDPReplyPacket(uinfo, wireResp)
 		if err != nil {
 			if e.store != nil {
 				e.store.EndProxied(connID, err)
@@ -1621,6 +1664,9 @@ func (e *Engine) serveTCPDNSStream(
 			return
 		}
 
+		// Capture cache generation BEFORE reading config so a concurrent ReloadConfig
+		// can never pair an old config snapshot with the post-reload cache generation.
+		cacheGen := e.dnsCache.Generation()
 		curCfg := e.currentConfig()
 		if curCfg == nil {
 			curCfg = cfg
@@ -1643,6 +1689,42 @@ func (e *Engine) serveTCPDNSStream(
 			} else {
 				useProxy = false
 			}
+		} else if curCfg != nil {
+			if !curCfg.ShouldProxyDNSForProxy() {
+				return
+			}
+			if entry.ProcName != "" {
+				match := curCfg.Match(entry.ProcName, entry.ProcPath, entry.OrigDstPort)
+				if isKernelSystemDefaultBypass(entry.PID, match) {
+					match = config.MatchResult{RuleName: "SystemKernelGuard", Action: config.ActionDirect}
+				}
+				switch match.Action {
+				case config.ActionBlock:
+					return
+				case config.ActionDirect:
+					if dialDirect == nil {
+						return
+					}
+					useProxy = false
+					ruleName = match.RuleName
+				case config.ActionProxy:
+					if match.Proxy == nil {
+						return
+					}
+					proxyKey = match.ProxyKey
+					proxyCfg = *match.Proxy
+					ruleName = match.RuleName
+				}
+			} else if proxyKey != "" {
+				// Always refresh the proxy definition from the current live config so an
+				// existing long-lived TCP:53 stream cannot dial a stale proxy after hot-reload
+				// and write its response into the new cache generation.
+				freshProxy, ok := curCfg.Proxies[proxyKey]
+				if !ok {
+					return
+				}
+				proxyCfg = freshProxy
+			}
 		}
 
 		var (
@@ -1651,6 +1733,9 @@ func (e *Engine) serveTCPDNSStream(
 		)
 
 		if !useProxy {
+			if dialDirect == nil {
+				return
+			}
 			resp, err = QueryDNSOverTCP(ctx, dialDirect, query, 5*time.Second)
 			if err == nil && e.store != nil && validMeta {
 				e.store.RecordEvent(telemetry.ConnRecord{
@@ -1668,10 +1753,9 @@ func (e *Engine) serveTCPDNSStream(
 		} else {
 			var hit bool
 			if validMeta {
-				resp, hit = e.dnsCache.Get(proxyKey, meta.QName, meta.QType, meta.TxID)
+				resp, hit = e.dnsCache.GetForQuery(proxyKey, meta)
 			}
 			if !hit {
-				cacheGen := e.dnsCache.Generation()
 				useDoH := curCfg.IsDoHUpstream()
 				dohURL := curCfg.EffectiveDoHURL()
 				dnsHost, dnsPort := curCfg.EffectiveDNSUpstream()
@@ -1708,8 +1792,11 @@ func (e *Engine) serveTCPDNSStream(
 						return dialProxy(dctx, proxyCfg, dnsHost, dnsPort)
 					}, query, 5*time.Second)
 				}
-				if err == nil && validMeta {
-					e.dnsCache.PutWithMeta(cacheGen, proxyKey, meta.QName, meta.QType, resp, age)
+				if err == nil {
+					if validMeta {
+						e.dnsCache.PutWithMeta(cacheGen, proxyKey, meta.QName, meta.QType, resp, age)
+					}
+					resp = applyAgeToDNSResponse(resp, age)
 				}
 				if e.store != nil && connID != 0 {
 					if err == nil {

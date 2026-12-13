@@ -103,3 +103,98 @@ func TestManagerNewFailsIfInitialConfigDirUnwritable(t *testing.T) {
 		t.Fatal("expected NewManager to return error when initial default config save fails")
 	}
 }
+
+func TestManagerEmergencyCleanupConflictIsNotSuccess(t *testing.T) {
+	mgr := &Manager{
+		lastSysProxyConf: "Skipped auto-restore of ProxyEnable because ProxyServer changed externally",
+		unloadDriverFn: func() (windivert.UnloadResult, error) {
+			return windivert.UnloadResult{Stopped: true, Deleted: true}, nil
+		},
+	}
+	res := mgr.EmergencyCleanup()
+	if res.SysProxyRestored || res.OK {
+		t.Fatalf("skipped restoration must not report success: restored=%v ok=%v conflict=%q",
+			res.SysProxyRestored, res.OK, res.SysProxyConflict)
+	}
+	if res.SysProxyConflict == "" || res.Message == "" {
+		t.Fatalf("expected conflict detail and message, got %+v", res)
+	}
+}
+
+func TestManagerLiteralDPAPIPrefixPasswordRoundTrip(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := NewManager(cfgPath, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, literal := range []string{"dpapi:demo!", "dpapi:", "dpapi:QUFBQQ=="} {
+		c := mgr.Config()
+		p := c.Proxies["local_socks5"]
+		p.Password = literal
+		p.PasswordAction = config.PasswordActionReplace
+		c.Proxies["local_socks5"] = p
+
+		if _, _, err := mgr.SaveAndApplyConfig(mgr.SavedConfigVersion(), c); err != nil {
+			t.Fatalf("SaveAndApplyConfig(%q) failed: %v", literal, err)
+		}
+		loaded, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatalf("config.Load after saving %q failed: %v", literal, err)
+		}
+		if loaded.Proxies["local_socks5"].Password != literal {
+			t.Fatalf("literal password mismatch: got %q, want %q", loaded.Proxies["local_socks5"].Password, literal)
+		}
+	}
+}
+
+func TestManagerCrossInstanceStaleWriterRejected(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "shared.json")
+	a, err := NewManager(cfgPath, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewManager(cfgPath, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	x, y := a.Config(), b.Config()
+	oldVer := b.SavedConfigVersion()
+	x.RedirectPort = 39001
+	y.SniffTimeoutMs = 517
+
+	if _, _, err := a.SaveAndApplyConfig(a.SavedConfigVersion(), x); err != nil {
+		t.Fatalf("writer A save failed: %v", err)
+	}
+	if _, curVer, err := b.SaveAndApplyConfig(oldVer, y); err == nil {
+		t.Fatal("stale writer B unexpectedly succeeded and overwrote writer A")
+	} else if _, ok := IsVersionConflict(err); !ok || curVer <= oldVer {
+		t.Fatalf("expected ErrConfigVersionConflict with bumped version, got err=%v curVer=%d", err, curVer)
+	}
+
+	// Verify writer A's persisted change survived intact.
+	onDisk, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.RedirectPort != 39001 {
+		t.Fatalf("writer A RedirectPort was clobbered: got %d, want 39001", onDisk.RedirectPort)
+	}
+
+	// After conflict refresh, writer B can retry cleanly with the updated version.
+	refreshed := b.Config()
+	if refreshed.RedirectPort != 39001 {
+		t.Fatalf("writer B did not reload latest disk config on conflict: got port %d", refreshed.RedirectPort)
+	}
+	refreshed.SniffTimeoutMs = 517
+	if _, _, err := b.SaveAndApplyConfig(b.SavedConfigVersion(), refreshed); err != nil {
+		t.Fatalf("refreshed writer B save failed: %v", err)
+	}
+	finalCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalCfg.RedirectPort != 39001 || finalCfg.SniffTimeoutMs != 517 {
+		t.Fatalf("merged final config mismatch: port=%d sniff=%d", finalCfg.RedirectPort, finalCfg.SniffTimeoutMs)
+	}
+}

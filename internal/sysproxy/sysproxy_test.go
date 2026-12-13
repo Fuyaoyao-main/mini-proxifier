@@ -213,3 +213,68 @@ func TestGuardStopReportsWatcherTimeout(t *testing.T) {
 		t.Fatalf("ProxyEnable should still be restored even if watcher wait timed out: %+v", res)
 	}
 }
+
+type failingStartSession struct {
+	done chan struct{}
+}
+
+func (s *failingStartSession) Arm() error { return nil }
+func (s *failingStartSession) Wait() (bool, bool, error) {
+	return false, false, errors.New("simulated early watcher exit")
+}
+func (s *failingStartSession) SignalStop() {}
+func (s *failingStartSession) Close()      { close(s.done) }
+
+type startupRaceRegOps struct {
+	*fakeRegOps
+	sess *failingStartSession
+}
+
+func (r *startupRaceRegOps) OpenNotify() (notifySession, error) { return r.sess, nil }
+func (r *startupRaceRegOps) SetEnabled(en bool) error {
+	if !en {
+		select {
+		case <-r.sess.done:
+		case <-time.After(time.Second):
+			return errors.New("watcher did not exit before SetEnabled(false)")
+		}
+	}
+	return r.fakeRegOps.SetEnabled(en)
+}
+
+func TestGuardRejectsStartupAndRollsBackWhenWatcherExitsDuringStart(t *testing.T) {
+	ops := &startupRaceRegOps{
+		fakeRegOps: newFakeRegOps(State{Enabled: true, Server: "127.0.0.1:7890"}),
+		sess:       &failingStartSession{done: make(chan struct{})},
+	}
+	g := newGuardWithOps(ops, nil, 0, 100*time.Millisecond)
+	err := g.Start(true)
+	defer g.Stop()
+
+	if err == nil {
+		t.Fatal("expected Start to fail when watcher exits before startup commits")
+	}
+	if g.IsActive() {
+		t.Fatal("guard reported active even though watcher exited during Start")
+	}
+	if !ops.state.Enabled {
+		t.Fatal("ProxyEnable was not rolled back after watcher died during Start")
+	}
+}
+
+func TestGuardStopSkipsRestoreWhenProxyServerClearedExternally(t *testing.T) {
+	ops := newFakeRegOps(State{Enabled: true, Server: "127.0.0.1:7890"})
+	g := newGuardWithOps(ops, nil, 0, 100*time.Millisecond)
+	if err := g.Start(true); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	ops.mu.Lock()
+	ops.state.Server = ""
+	ops.mu.Unlock()
+
+	res := g.Stop()
+	if !res.Conflict || res.Restored || ops.state.Enabled {
+		t.Fatalf("external ProxyServer clear should report conflict and skip restore: res=%+v enabled=%v", res, ops.state.Enabled)
+	}
+}

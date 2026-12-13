@@ -92,6 +92,10 @@ export const SettingsView: React.FC<Props> = ({
       return;
     }
     const cleanedDNS = dnsUpstream.trim();
+    if (systemDNSMode !== 'off' && proxyKeys.length === 0) {
+      onError('开启 Windows 共享 DNS 接管（智能分流/全部代理）前，请先至少配置一个可用代理节点');
+      return;
+    }
     if ((proxyDNS || systemDNSMode !== 'off') && !cleanedDNS) {
       onError('请填写有效的远程上游 DNS 地址（如 https://cloudflare-dns.com/dns-query 或 1.1.1.1:53）');
       return;
@@ -633,7 +637,7 @@ export const SettingsView: React.FC<Props> = ({
                 常规停止仅释放本程序自身句柄；仅当需要强制停止并注销共享 WinDivert 系统服务时使用此操作。每一步停止、系统代理恢复与服务注销结果均会如实回报，绝不掩盖失败。
                 {lastCleanup && (
                   <div className="mono" style={{ marginTop: 6, color: lastCleanup.ok ? 'var(--emerald)' : 'var(--rose)' }}>
-                    [{lastCleanup.ok ? '已确认完成' : '存在失败步骤'}] 引擎停止: {lastCleanup.engine_stopped ? 'OK' : `FAIL (${lastCleanup.engine_stop_error})`} | 系统代理恢复: {lastCleanup.sys_proxy_restored ? 'OK' : `FAIL (${lastCleanup.sys_proxy_error})`} | 驱动停止: {lastCleanup.driver?.stopped ? 'OK' : 'FAIL'} | 驱动注销: {lastCleanup.driver?.deleted ? 'OK' : lastCleanup.driver?.marked_for_delete ? '待删（被占用）' : 'FAIL'}
+                    [{lastCleanup.ok ? '已确认完成' : '存在失败步骤'}] 引擎停止: {lastCleanup.engine_stopped ? 'OK' : `FAIL (${lastCleanup.engine_stop_error || '未知错误'})`} | 系统代理恢复: {lastCleanup.sys_proxy_restored ? 'OK' : lastCleanup.sys_proxy_conflict ? '未自动恢复（外部冲突）' : `FAIL (${lastCleanup.sys_proxy_error || '未知错误'})`} | 驱动停止: {lastCleanup.driver?.stopped ? 'OK' : 'FAIL'} | 驱动注销: {lastCleanup.driver?.deleted ? 'OK' : lastCleanup.driver?.marked_for_delete ? '待删（被占用）' : 'FAIL'}
                   </div>
                 )}
               </div>

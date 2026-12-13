@@ -183,3 +183,31 @@ func TestAtomicSavePreservesExistingFileOnReplaceFailure(t *testing.T) {
 		t.Fatalf("failed atomic save modified original file")
 	}
 }
+
+func TestSystemDNSNonOffModesRequireAtLeastOneProxy(t *testing.T) {
+	for _, mode := range []string{SystemDNSSplit, SystemDNSProxyAll} {
+		cfg := DefaultConfig()
+		cfg.Proxies = map[string]ProxyConfig{}
+		cfg.SystemDNSProxy = ""
+		cfg.Rules = []Rule{}
+		cfg.DefaultAction = ActionDirect
+		cfg.SystemDNSMode = mode
+		if err := cfg.NormalizeAndValidate(); err == nil {
+			t.Errorf("system_dns_mode=%q accepted with empty proxies map", mode)
+		}
+
+		// Profiles setting non-off system_dns_mode without any proxy must also fail validation.
+		cfgProf := DefaultConfig()
+		cfgProf.Proxies = map[string]ProxyConfig{}
+		cfgProf.SystemDNSProxy = ""
+		cfgProf.Rules = []Rule{}
+		cfgProf.DefaultAction = ActionDirect
+		cfgProf.SystemDNSMode = SystemDNSOff
+		cfgProf.Profiles = []RuleProfile{
+			{Name: "P1", DefaultAction: ActionDirect, SystemDNSMode: mode},
+		}
+		if err := cfgProf.NormalizeAndValidate(); err == nil {
+			t.Errorf("profile with system_dns_mode=%q accepted with empty proxies map", mode)
+		}
+	}
+}
