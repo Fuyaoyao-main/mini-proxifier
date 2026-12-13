@@ -2,17 +2,93 @@ import type {
   AppConfig,
   AppStatus,
   ConnRecord,
+  EmergencyCleanupResponse,
   LogEntry,
   ProxyConfig,
   ProxyTestResult,
   RunningProcess,
 } from './types';
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
+declare global {
+  interface Window {
+    __mpIssueAuthNonce?: () => Promise<string>;
+  }
+}
+
+export class ConfigConflictError extends Error {
+  currentVersion: number;
+  currentConfig?: AppConfig;
+
+  constructor(message: string, currentVersion: number, currentConfig?: AppConfig) {
+    super(message);
+    this.name = 'ConfigConflictError';
+    this.currentVersion = currentVersion;
+    this.currentConfig = currentConfig;
+  }
+}
+
+let csrfToken = '';
+let authPromise: Promise<void> | null = null;
+
+async function bootstrapSession(): Promise<void> {
+  if (typeof window.__mpIssueAuthNonce !== 'function') {
+    throw new Error('未检测到本地宿主鉴权通道，请在 Mini-Proxifier 桌面客户端窗口内使用');
+  }
+  const nonce = await window.__mpIssueAuthNonce();
+  const resp = await fetch('/api/auth/session', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nonce }),
   });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.csrf_token) {
+    throw new Error(data?.error || `会话初始化失败 (HTTP ${resp.status})`);
+  }
+  csrfToken = data.csrf_token;
+}
+
+export async function ensureAuth(force = false): Promise<void> {
+  if (!force && csrfToken) {
+    return;
+  }
+  if (force) {
+    csrfToken = '';
+    authPromise = null;
+  }
+  if (!authPromise) {
+    authPromise = bootstrapSession().catch((err) => {
+      authPromise = null;
+      throw err;
+    });
+  }
+  return authPromise;
+}
+
+async function rawRequest(url: string, init?: RequestInit, retried = false): Promise<Response> {
+  await ensureAuth();
+  const method = (init?.method || 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+  if (method !== 'GET' && method !== 'HEAD' && csrfToken) {
+    headers['X-MP-CSRF'] = csrfToken;
+  }
+  const resp = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
+    headers,
+  });
+  if (resp.status === 401 && !retried) {
+    await ensureAuth(true);
+    return rawRequest(url, init, true);
+  }
+  return resp;
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await rawRequest(url, init);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data?.error || `HTTP ${resp.status}`);
@@ -20,17 +96,63 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface VersionedConfig {
+  config: AppConfig;
+  version: number;
+}
+
 export const api = {
+  ensureAuth,
   getStatus: () => request<AppStatus>('/api/status'),
-  getConfig: () => request<AppConfig>('/api/config'),
-  saveConfig: (cfg: AppConfig) =>
-    request<AppConfig>('/api/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+  getConfig: async (): Promise<VersionedConfig> => {
+    const resp = await rawRequest('/api/config');
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || `HTTP ${resp.status}`);
+    }
+    const ver = Number(resp.headers.get('X-Config-Version') || '0');
+    return { config: data as AppConfig, version: Number.isFinite(ver) ? ver : 0 };
+  },
+  saveConfig: async (cfg: AppConfig, expectedVersion?: number): Promise<VersionedConfig> => {
+    const headers: Record<string, string> = {};
+    if (expectedVersion && expectedVersion > 0) {
+      headers['X-Config-Version'] = String(expectedVersion);
+    }
+    const resp = await rawRequest('/api/config', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(cfg),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 409) {
+      throw new ConfigConflictError(
+        data?.error || '配置已被其他操作更新，请重试',
+        Number(data?.current_version || resp.headers.get('X-Config-Version') || '0'),
+        data?.config as AppConfig | undefined
+      );
+    }
+    if (!resp.ok) {
+      throw new Error(data?.error || `HTTP ${resp.status}`);
+    }
+    const ver = Number(resp.headers.get('X-Config-Version') || '0');
+    return { config: data as AppConfig, version: Number.isFinite(ver) ? ver : 0 };
+  },
   startEngine: () => request<AppStatus>('/api/engine/start', { method: 'POST' }),
   stopEngine: () => request<AppStatus>('/api/engine/stop', { method: 'POST' }),
-  testProxy: (proxy: ProxyConfig, targetHost = 'www.google.com', targetPort = 443) =>
+  testProxy: (
+    proxy: ProxyConfig,
+    targetHost = 'www.google.com',
+    targetPort = 443,
+    proxyKey?: string
+  ) =>
     request<ProxyTestResult>('/api/proxies/test', {
       method: 'POST',
-      body: JSON.stringify({ proxy, target_host: targetHost, target_port: targetPort }),
+      body: JSON.stringify({
+        proxy_key: proxyKey,
+        proxy,
+        target_host: targetHost,
+        target_port: targetPort,
+      }),
     }),
   listProcesses: () => request<RunningProcess[]>('/api/processes'),
   getConnections: () => request<ConnRecord[]>('/api/connections'),
@@ -38,11 +160,24 @@ export const api = {
     request<{ ok: boolean }>('/api/connections/clear', { method: 'POST' }),
   getLogs: (afterId = 0) => request<LogEntry[]>(`/api/logs?after_id=${afterId}`),
   clearLogs: () => request<{ ok: boolean }>('/api/logs/clear', { method: 'POST' }),
-  relaunchAdmin: () => request<{ ok: boolean }>('/api/relaunch-admin', { method: 'POST' }),
-  emergencyCleanup: () =>
-    request<{ ok: boolean; output: string; status: AppStatus }>('/api/emergency-cleanup', {
-      method: 'POST',
-    }),
+  clearDiskLogs: () =>
+    request<{ ok: boolean; status?: AppStatus }>('/api/logs/clear-disk', { method: 'POST' }),
+  relaunchAdmin: () =>
+    request<{ ok: boolean; config_path?: string }>('/api/relaunch-admin', { method: 'POST' }),
+  emergencyCleanup: async (): Promise<EmergencyCleanupResponse> => {
+    const resp = await rawRequest('/api/emergency-cleanup', { method: 'POST' });
+    const data = (await resp.json().catch(() => ({}))) as EmergencyCleanupResponse;
+    if (!resp.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: data?.error || data?.output || `清理失败 (HTTP ${resp.status})`,
+        output: data?.output || data?.error || `HTTP ${resp.status}`,
+        cleanup: data?.cleanup,
+        status: data?.status,
+      };
+    }
+    return data;
+  },
 };
 
 export function formatBytes(bytes: number): string {
@@ -54,7 +189,9 @@ export function formatBytes(bytes: number): string {
     val /= 1024;
     idx++;
   }
-  return val >= 100 || idx === 0 ? `${Math.round(val)} ${units[idx]}` : `${val.toFixed(1)} ${units[idx]}`;
+  return val >= 100 || idx === 0
+    ? `${Math.round(val)} ${units[idx]}`
+    : `${val.toFixed(1)} ${units[idx]}`;
 }
 
 export function formatRate(bps: number): string {

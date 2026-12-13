@@ -16,7 +16,7 @@ import type {
   LogEntry,
   StreamFrame,
 } from './types';
-import { api, formatRate } from './api';
+import { api, ConfigConflictError, formatRate } from './api';
 import { ConnectionsView } from './components/ConnectionsView';
 import { RulesView } from './components/RulesView';
 import { ProxiesView } from './components/ProxiesView';
@@ -26,7 +26,7 @@ import { SettingsView } from './components/SettingsView';
 type NavTab = 'connections' | 'rules' | 'proxies' | 'logs' | 'settings';
 
 const emptyStatus: AppStatus = {
-  version: '0.4.1',
+  version: '0.5.0',
   pid: 0,
   is_admin: false,
   engine_running: false,
@@ -57,9 +57,11 @@ export const App: React.FC = () => {
   const [connections, setConnections] = useState<ConnRecord[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [engineBusy, setEngineBusy] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [quickRuleProc, setQuickRuleProc] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
-  const lastConfigVersionRef = useRef<number>(0);
+  const configVersionRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
@@ -67,47 +69,55 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3200);
+    const t = setTimeout(() => setToast(null), 4000);
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Initial load of config + status + logs
+  // Step 1: Establish native authenticated session before loading API resources or SSE stream.
   useEffect(() => {
+    let cancelled = false;
     api
-      .getConfig()
-      .then(setConfig)
-      .catch((e) => showToast(`加载配置失败：${e.message}`, true));
-
-    api
-      .getStatus()
-      .then((st) => {
-        if (st.config_version) {
-          lastConfigVersionRef.current = st.config_version;
-        }
+      .ensureAuth()
+      .then(async () => {
+        if (cancelled) return;
+        setAuthReady(true);
+        setAuthError(null);
+        const [cfgRes, st] = await Promise.all([api.getConfig(), api.getStatus()]);
+        if (cancelled) return;
+        configVersionRef.current = cfgRes.version || st.saved_config_version || st.config_version || 1;
+        setConfig(cfgRes.config);
         setStatus(st);
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (cancelled) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setAuthError(msg);
+        showToast(`初始化会话失败：${msg}`, true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [showToast]);
 
-  // Real-time SSE stream subscription
+  // Step 2: Real-time SSE stream subscription (runs only after HttpOnly session cookie is established).
   useEffect(() => {
+    if (!authReady) return;
     const es = new EventSource('/api/stream');
     es.onmessage = (ev) => {
       try {
         const frame = JSON.parse(ev.data) as StreamFrame;
         setStatus(frame.status);
         setConnections(frame.connections || []);
-        const ver = frame.status?.config_version || 0;
-        if (ver > 0) {
-          if (lastConfigVersionRef.current === 0) {
-            lastConfigVersionRef.current = ver;
-          } else if (ver !== lastConfigVersionRef.current) {
-            lastConfigVersionRef.current = ver;
-            api
-              .getConfig()
-              .then(setConfig)
-              .catch(() => {});
-          }
+        const ver = frame.status?.saved_config_version || frame.status?.config_version || 0;
+        if (ver > 0 && ver !== configVersionRef.current) {
+          configVersionRef.current = ver;
+          api
+            .getConfig()
+            .then((res) => {
+              configVersionRef.current = res.version || ver;
+              setConfig(res.config);
+            })
+            .catch(() => {});
         }
         if (frame.logs && frame.logs.length > 0) {
           setLogs((prev) => {
@@ -124,7 +134,7 @@ export const App: React.FC = () => {
       }
     };
     return () => es.close();
-  }, []);
+  }, [authReady]);
 
   const handleToggleEngine = async () => {
     const wasRunning = status.engine_running;
@@ -135,11 +145,23 @@ export const App: React.FC = () => {
       if (wasRunning) {
         if (next.engine_running) {
           showToast('停止接管未完全完成，请重试或使用「立即清理驱动」', true);
+        } else if (next.sys_proxy_conflict) {
+          showToast(`接管已停止，但系统代理恢复存在冲突：${next.sys_proxy_conflict}`, true);
+        } else if (next.sys_proxy_error) {
+          showToast(`接管已停止，但系统代理恢复失败：${next.sys_proxy_error}`, true);
         } else {
-          showToast('透明代理接管已停止并卸载驱动');
+          showToast('透明代理接管已停止（WinDivert 句柄已释放）');
         }
       } else {
-        showToast(next.engine_running ? '透明代理接管已启动' : '启动未生效，请查看日志', !next.engine_running);
+        if (!next.engine_running) {
+          showToast(next.engine_error || '启动未生效，请查看日志', true);
+        } else if (next.ipv6_warning) {
+          showToast(`接管已启动（仅 IPv4 模式）：${next.ipv6_warning}`, true);
+        } else if (next.sys_proxy_error) {
+          showToast(`接管已启动，但系统代理守卫失败：${next.sys_proxy_error}`, true);
+        } else {
+          showToast('透明代理接管已启动并确认就绪');
+        }
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -151,6 +173,7 @@ export const App: React.FC = () => {
   const handleRelaunchAdmin = async () => {
     try {
       await api.relaunchAdmin();
+      showToast('已发起管理员提权重启，等待新实例确认加载配置后自动切换...');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -158,27 +181,51 @@ export const App: React.FC = () => {
 
   const handleSaveConfig = async (nextCfg: AppConfig, msg: string) => {
     try {
-      const saved = await api.saveConfig(nextCfg);
-      if (lastConfigVersionRef.current > 0) {
-        lastConfigVersionRef.current += 1;
-      }
-      setConfig(saved);
+      const res = await api.saveConfig(nextCfg, configVersionRef.current || undefined);
+      configVersionRef.current = res.version;
+      setConfig(res.config);
       showToast(msg);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
+      if (err instanceof ConfigConflictError) {
+        configVersionRef.current = err.currentVersion;
+        if (err.currentConfig) {
+          setConfig(err.currentConfig);
+        }
+        showToast(`${err.message}（界面已同步为最新配置）`, true);
+      } else {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
       throw err;
     }
   };
 
   const handleClearClosed = async () => {
-    await api.clearClosedConnections();
-    showToast('已清理历史连接记录');
+    try {
+      await api.clearClosedConnections();
+      showToast('已清理历史连接记录');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
   };
 
   const handleClearLogs = async () => {
-    await api.clearLogs();
-    setLogs([]);
-    showToast('日志面板已清空');
+    try {
+      await api.clearLogs();
+      setLogs([]);
+      showToast('实时日志面板已清空（仅清理内存显示，磁盘日志未删除）');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const handleClearDiskLogs = async () => {
+    try {
+      const res = await api.clearDiskLogs();
+      if (res.status) setStatus(res.status);
+      showToast('磁盘日志文件及轮换备份已删除');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
   };
 
   const handleQuickRule = (procName: string) => {
@@ -187,7 +234,7 @@ export const App: React.FC = () => {
   };
 
   const proxyCount = config ? Object.keys(config.proxies || {}).length : 0;
-  const ruleCount = config ? config.rules.length : 0;
+  const ruleCount = config ? (config.rules || []).length : 0;
 
   return (
     <div className="app-shell">
@@ -215,10 +262,20 @@ export const App: React.FC = () => {
             <div className="engine-state">
               <span
                 className={`status-dot ${
-                  status.engine_running ? 'running' : !status.is_admin ? 'warning' : ''
+                  status.engine_running
+                    ? 'running'
+                    : status.engine_error || !status.is_admin
+                    ? 'warning'
+                    : ''
                 }`}
               />
-              <span>{status.engine_running ? '接管运行中' : '引擎已停止'}</span>
+              <span>
+                {status.engine_running
+                  ? '接管运行中'
+                  : status.engine_error
+                  ? '引擎异常停止'
+                  : '引擎已停止'}
+              </span>
             </div>
             {status.engine_running && status.active_redirect_port && (
               <span className="engine-port mono">:{status.active_redirect_port}</span>
@@ -229,7 +286,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className={`btn btn-block ${status.engine_running ? 'btn-danger' : 'btn-primary'}`}
-              disabled={engineBusy}
+              disabled={engineBusy || !authReady}
               onClick={handleToggleEngine}
             >
               {status.engine_running ? <Square size={14} /> : <Play size={14} />}
@@ -243,6 +300,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-block"
+              disabled={!authReady}
               onClick={handleRelaunchAdmin}
             >
               <ShieldAlert size={14} />
@@ -309,9 +367,9 @@ export const App: React.FC = () => {
           </div>
           <div className="rail-hint">
             {status.sys_proxy_guard_active
-              ? '系统代理已接管压制'
+              ? '手动代理开关守卫中'
               : status.sys_proxy_enabled
-              ? '系统代理开启中（可于设置接管）'
+              ? 'Windows 手动代理开启中'
               : config?.close_to_tray === false
               ? '关闭窗口将直接退出'
               : '关闭窗口自动隐藏至托盘'}
@@ -320,7 +378,16 @@ export const App: React.FC = () => {
       </aside>
 
       <main className="main-area">
-        {!status.is_admin && (
+        {authError && (
+          <div className="admin-banner">
+            <div className="admin-banner-text">
+              <ShieldAlert size={16} />
+              <span>鉴权未就绪：{authError}</span>
+            </div>
+          </div>
+        )}
+
+        {!status.is_admin && authReady && (
           <div className="admin-banner">
             <div className="admin-banner-text">
               <ShieldAlert size={16} />
@@ -331,6 +398,28 @@ export const App: React.FC = () => {
             <button type="button" className="btn btn-sm btn-primary" onClick={handleRelaunchAdmin}>
               以管理员身份重启
             </button>
+          </div>
+        )}
+
+        {status.engine_error && !status.engine_running && (
+          <div className="admin-banner">
+            <div className="admin-banner-text">
+              <ShieldAlert size={16} />
+              <span>引擎最近异常停止：{status.engine_error}</span>
+            </div>
+          </div>
+        )}
+
+        {(status.sys_proxy_error || status.sys_proxy_conflict || status.ipv6_warning) && (
+          <div className="admin-banner">
+            <div className="admin-banner-text">
+              <ShieldAlert size={16} />
+              <span>
+                {[status.ipv6_warning, status.sys_proxy_conflict, status.sys_proxy_error]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </div>
           </div>
         )}
 
@@ -351,6 +440,7 @@ export const App: React.FC = () => {
             initialNewRuleProc={quickRuleProc}
             onClearInitialProc={() => setQuickRuleProc(null)}
             onSaveConfig={handleSaveConfig}
+            onError={(m) => showToast(m, true)}
           />
         )}
 
@@ -365,7 +455,9 @@ export const App: React.FC = () => {
         {tab === 'logs' && (
           <LogsView
             logs={logs}
+            diskLogSizeBytes={status.disk_log_size_bytes || 0}
             onClearLogs={handleClearLogs}
+            onClearDiskLogs={handleClearDiskLogs}
             onToast={(m) => showToast(m)}
           />
         )}
@@ -375,6 +467,8 @@ export const App: React.FC = () => {
             config={config}
             status={status}
             onSaveConfig={handleSaveConfig}
+            onClearDiskLogs={handleClearDiskLogs}
+            onStatusUpdate={setStatus}
             onToast={(m) => showToast(m)}
             onError={(m) => showToast(m, true)}
           />

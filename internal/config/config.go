@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -26,9 +27,24 @@ const (
 	SystemDNSProxyAll = "proxy_all"
 )
 
+const (
+	UnresolvedOwnerDirect = "direct"
+	UnresolvedOwnerBlock  = "block"
+)
+
+const (
+	PasswordActionKeep    = "keep"
+	PasswordActionReplace = "replace"
+	PasswordActionClear   = "clear"
+)
+
+const (
+	CurrentSchemaVersion = 2
+	DefaultDNSUpstream   = "https://cloudflare-dns.com/dns-query"
+)
+
 // DefaultSystemDNSDirectDomains lists mainland China & local suffixes kept on local DNS
-// in "split" mode so direct browsers (e.g. Edge) retain fast domestic CDN routing while
-// all overseas/unlisted domains resolve remotely via proxy.
+// in "split" mode when the user explicitly opts into system DNS interception.
 var DefaultSystemDNSDirectDomains = []string{
 	"cn",
 	"qq.com", "weixin.qq.com", "wechat.com", "gtimg.com", "qpic.cn",
@@ -49,7 +65,7 @@ var alwaysLocalDNSSuffixes = []string{
 	"lan", "local", "home.arpa", "localhost", "localdomain", "internal", "in-addr.arpa", "ip6.arpa",
 }
 
-// RuleProfile stores a named snapshot of routing rules and default policy (e.g. whitelist mode).
+// RuleProfile stores a named snapshot of routing rules and default policy.
 type RuleProfile struct {
 	Name          string `json:"name"`
 	Description   string `json:"description,omitempty"`
@@ -64,12 +80,17 @@ type ProxyConfig struct {
 	Address  string `json:"address"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
+
+	// API-only metadata fields (never persisted to disk).
+	PasswordSet       bool   `json:"password_set,omitempty"`
+	PasswordAction    string `json:"password_action,omitempty"`     // "keep" (default), "replace", "clear"
+	PasswordSourceKey string `json:"password_source_key,omitempty"` // original proxy key when renaming
 }
 
 type Rule struct {
 	Name      string   `json:"name"`
 	Enabled   *bool    `json:"enabled,omitempty"` // nil means true
-	Processes []string `json:"processes"`         // exe basename (e.g. "Antigravity.exe") or glob/path pattern
+	Processes []string `json:"processes"`         // exe basename (e.g. "curl.exe") or glob/path pattern
 	Ports     []uint16 `json:"ports,omitempty"`
 	Action    Action   `json:"action"`
 	Proxy     string   `json:"proxy,omitempty"`
@@ -80,17 +101,22 @@ func (r Rule) IsEnabled() bool {
 }
 
 type Config struct {
+	SchemaVersion            int                    `json:"schema_version,omitempty"`
 	RedirectPort             uint16                 `json:"redirect_port"`
 	BypassPrivateIPs         bool                   `json:"bypass_private_ips"`
 	SniffSNI                 bool                   `json:"sniff_sni"`
 	SniffTimeoutMs           int                    `json:"sniff_timeout_ms"`
 	LogLevel                 string                 `json:"log_level"`
+	PersistConnectionLogs    bool                   `json:"persist_connection_logs,omitempty"`
+	DiagnosticUntilMs        int64                  `json:"diagnostic_until_ms,omitempty"`
 	CloseToTray              *bool                  `json:"close_to_tray,omitempty"`
 	DisableSystemProxy       bool                   `json:"disable_system_proxy"`
 	RestoreSystemProxyOnStop *bool                  `json:"restore_system_proxy_on_stop,omitempty"`
 	BlockQUICForProxy        *bool                  `json:"block_quic_for_proxy,omitempty"`
 	BlockUDPForProxy         *bool                  `json:"block_udp_for_proxy,omitempty"`
 	ProxyDNSForProxy         *bool                  `json:"proxy_dns_for_proxy,omitempty"`
+	UnresolvedOwnerPolicy    string                 `json:"unresolved_owner_policy,omitempty"`
+	StrictDualStack          bool                   `json:"strict_dual_stack,omitempty"`
 	DNSUpstream              string                 `json:"dns_upstream,omitempty"`
 	SystemDNSMode            string                 `json:"system_dns_mode,omitempty"`
 	SystemDNSProxy           string                 `json:"system_dns_proxy,omitempty"`
@@ -123,9 +149,39 @@ func (c *Config) ShouldProxyDNSForProxy() bool {
 	return c.ProxyDNSForProxy == nil || *c.ProxyDNSForProxy
 }
 
-const (
-	DefaultDNSUpstream = "https://cloudflare-dns.com/dns-query"
-)
+// EffectiveUnresolvedOwnerPolicy returns "direct" or "block".
+func (c *Config) EffectiveUnresolvedOwnerPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(c.UnresolvedOwnerPolicy)) {
+	case UnresolvedOwnerBlock:
+		return UnresolvedOwnerBlock
+	default:
+		return UnresolvedOwnerDirect
+	}
+}
+
+// ValidateHostPort validates a host:port string ensuring a non-empty valid host and port in 1..65535.
+func ValidateHostPort(raw string) (string, uint16, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", 0, fmt.Errorf("address cannot be empty")
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return "", 0, err
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", 0, fmt.Errorf("empty host")
+	}
+	if strings.ContainsAny(host, " \t\r\n/\\@") {
+		return "", 0, fmt.Errorf("invalid host %q", host)
+	}
+	p, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || p == 0 {
+		return "", 0, fmt.Errorf("invalid port %q (expected 1-65535)", portStr)
+	}
+	return host, uint16(p), nil
+}
 
 // IsDoHUpstream reports whether DNSUpstream is configured as an HTTPS DoH endpoint.
 func (c *Config) IsDoHUpstream() bool {
@@ -160,26 +216,24 @@ func (c *Config) EffectiveDNSUpstream() (string, uint16) {
 		}
 		return "cloudflare-dns.com", 443
 	}
-	host, portStr, err := net.SplitHostPort(raw)
+	host, port, err := ValidateHostPort(raw)
 	if err != nil {
 		return strings.Trim(raw, "[]"), 53
 	}
-	p, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil || p == 0 {
-		return host, 53
-	}
-	return host, uint16(p)
+	return host, port
 }
 
 // EffectiveSystemDNSMode returns "off", "split", or "proxy_all".
+// When omitted or unrecognized, it safely defaults to "off" so Windows shared DNS
+// is never silently hijacked without explicit opt-in.
 func (c *Config) EffectiveSystemDNSMode() string {
 	switch strings.ToLower(strings.TrimSpace(c.SystemDNSMode)) {
-	case SystemDNSOff:
-		return SystemDNSOff
+	case SystemDNSSplit:
+		return SystemDNSSplit
 	case SystemDNSProxyAll:
 		return SystemDNSProxyAll
 	default:
-		return SystemDNSSplit
+		return SystemDNSOff
 	}
 }
 
@@ -252,6 +306,56 @@ type MatchResult struct {
 	Proxy    *ProxyConfig
 }
 
+// RedactedForAPI returns a deep copy safe to expose to the UI/HTTP API:
+// proxy passwords are stripped and replaced with PasswordSet=true/false.
+func (c *Config) RedactedForAPI() *Config {
+	cp := c.Clone()
+	if cp == nil {
+		return nil
+	}
+	for k, p := range cp.Proxies {
+		p.PasswordSet = p.Password != ""
+		p.Password = ""
+		p.PasswordAction = ""
+		p.PasswordSourceKey = ""
+		cp.Proxies[k] = p
+	}
+	return cp
+}
+
+// MergeProxySecrets reconciles incoming API proxy configs (where passwords may be redacted)
+// against existing persisted secrets, supporting keep, replace, clear, and proxy renames.
+func (c *Config) MergeProxySecrets(existing *Config) {
+	if c == nil {
+		return
+	}
+	for k, p := range c.Proxies {
+		action := strings.ToLower(strings.TrimSpace(p.PasswordAction))
+		srcKey := strings.TrimSpace(p.PasswordSourceKey)
+		if srcKey == "" {
+			srcKey = k
+		}
+
+		switch action {
+		case PasswordActionClear:
+			p.Password = ""
+		case PasswordActionReplace:
+			// Keep incoming p.Password as-is (may be empty if user replaced with empty).
+		default:
+			// Keep existing secret when incoming password is empty.
+			if p.Password == "" && existing != nil {
+				if prev, ok := existing.Proxies[srcKey]; ok {
+					p.Password = prev.Password
+				}
+			}
+		}
+		p.PasswordSet = false
+		p.PasswordAction = ""
+		p.PasswordSourceKey = ""
+		c.Proxies[k] = p
+	}
+}
+
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -261,6 +365,33 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
+
+	// Explicit migration notice for legacy configs before schema v2.
+	if cfg.SchemaVersion < CurrentSchemaVersion {
+		if strings.TrimSpace(cfg.SystemDNSMode) == "" {
+			cfg.SystemDNSMode = SystemDNSOff
+			log.Printf("[INFO]  Migrated legacy config schema v%d -> v%d: system_dns_mode defaulted to %q (opt-in)",
+				cfg.SchemaVersion, CurrentSchemaVersion, SystemDNSOff)
+		}
+		cfg.SchemaVersion = CurrentSchemaVersion
+	}
+
+	// Decrypt DPAPI-protected proxy passwords on load.
+	for name, p := range cfg.Proxies {
+		plain, legacyPlain, err := UnprotectSecret(p.Password)
+		if err != nil {
+			return nil, fmt.Errorf("proxy %q: %w", name, err)
+		}
+		if legacyPlain {
+			log.Printf("[WARN]  Proxy %q password is stored in legacy plaintext; it will be DPAPI-encrypted on next save.", name)
+		}
+		p.Password = plain
+		p.PasswordSet = false
+		p.PasswordAction = ""
+		p.PasswordSourceKey = ""
+		cfg.Proxies[name] = p
+	}
+
 	if err := cfg.NormalizeAndValidate(); err != nil {
 		return nil, err
 	}
@@ -268,6 +399,7 @@ func Load(path string) (*Config, error) {
 }
 
 // DefaultConfig returns a clean starter configuration for first-time launches.
+// Windows shared DNS interception (system_dns_mode) is OFF by default and requires explicit opt-in.
 func DefaultConfig() *Config {
 	closeToTray := true
 	restoreSysProxy := true
@@ -276,19 +408,22 @@ func DefaultConfig() *Config {
 	proxyDNS := true
 	enabled := true
 	return &Config{
+		SchemaVersion:            CurrentSchemaVersion,
 		RedirectPort:             38990,
 		BypassPrivateIPs:         true,
 		SniffSNI:                 true,
 		SniffTimeoutMs:           250,
 		LogLevel:                 "info",
+		PersistConnectionLogs:    false,
 		CloseToTray:              &closeToTray,
 		DisableSystemProxy:       false,
 		RestoreSystemProxyOnStop: &restoreSysProxy,
 		BlockQUICForProxy:        &blockQUIC,
 		BlockUDPForProxy:         &blockUDP,
 		ProxyDNSForProxy:         &proxyDNS,
+		UnresolvedOwnerPolicy:    UnresolvedOwnerDirect,
 		DNSUpstream:              DefaultDNSUpstream,
-		SystemDNSMode:            SystemDNSSplit,
+		SystemDNSMode:            SystemDNSOff,
 		SystemDNSProxy:           "local_socks5",
 		Proxies: map[string]ProxyConfig{
 			"local_socks5": {
@@ -309,12 +444,34 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Save validates cfg and atomically writes it to path as pretty-printed JSON.
+// Save validates cfg, encrypts proxy secrets with Windows DPAPI, and atomically writes
+// pretty-printed JSON to path using a unique temp file in the same directory.
+// If atomic replacement fails, the original file is left untouched and an error is returned.
 func Save(path string, cfg *Config) error {
 	cp := cfg.Clone()
+	if cp == nil {
+		return fmt.Errorf("config cannot be nil")
+	}
 	if err := cp.NormalizeAndValidate(); err != nil {
 		return err
 	}
+	cp.SchemaVersion = CurrentSchemaVersion
+
+	// Protect passwords with DPAPI and strip API-only transient fields before marshaling.
+	for name, p := range cp.Proxies {
+		if p.Password != "" {
+			enc, err := ProtectSecret(p.Password)
+			if err != nil {
+				return fmt.Errorf("encrypt proxy %q password: %w", name, err)
+			}
+			p.Password = enc
+		}
+		p.PasswordSet = false
+		p.PasswordAction = ""
+		p.PasswordSourceKey = ""
+		cp.Proxies[name] = p
+	}
+
 	data, err := json.MarshalIndent(cp, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -325,17 +482,35 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %q: %w", dir, err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("write temp config %q: %w", tmp, err)
+
+	tmpFile, err := os.CreateTemp(dir, ".mini-proxifier-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config in %q: %w", dir, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		// Fallback direct write on Windows if file is briefly locked by AV.
-		if err2 := os.WriteFile(path, data, 0o644); err2 != nil {
-			return fmt.Errorf("save config %q: %w", path, err2)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
 		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp config %q: %w", tmpPath, err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp config %q: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp config %q: %w", tmpPath, err)
+	}
+
+	if err := atomicReplaceFile(tmpPath, path); err != nil {
+		return fmt.Errorf("atomic replace config %q: %w", path, err)
+	}
+	cleanupTmp = false
 	return nil
 }
 
@@ -385,8 +560,8 @@ func (c *Config) Clone() *Config {
 }
 
 func cloneRules(src []Rule) []Rule {
-	if src == nil {
-		return nil
+	if len(src) == 0 {
+		return []Rule{}
 	}
 	dst := make([]Rule, len(src))
 	for i, r := range src {
@@ -397,9 +572,13 @@ func cloneRules(src []Rule) []Rule {
 		}
 		if r.Processes != nil {
 			rc.Processes = append([]string(nil), r.Processes...)
+		} else {
+			rc.Processes = []string{}
 		}
-		if r.Ports != nil {
+		if len(r.Ports) > 0 {
 			rc.Ports = append([]uint16(nil), r.Ports...)
+		} else {
+			rc.Ports = nil
 		}
 		dst[i] = rc
 	}
@@ -407,6 +586,9 @@ func cloneRules(src []Rule) []Rule {
 }
 
 func (c *Config) NormalizeAndValidate() error {
+	if c.SchemaVersion == 0 {
+		c.SchemaVersion = CurrentSchemaVersion
+	}
 	if c.RedirectPort == 0 {
 		c.RedirectPort = 38990
 	}
@@ -416,13 +598,30 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
-	c.LogLevel = strings.ToLower(c.LogLevel)
+	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
+	if c.LogLevel != "info" && c.LogLevel != "debug" {
+		return fmt.Errorf("invalid log_level %q (expected info or debug)", c.LogLevel)
+	}
 	if c.DefaultAction == "" {
 		c.DefaultAction = ActionDirect
 	}
 	if c.Proxies == nil {
 		c.Proxies = make(map[string]ProxyConfig)
 	}
+	if c.Rules == nil {
+		c.Rules = []Rule{}
+	}
+
+	c.UnresolvedOwnerPolicy = strings.ToLower(strings.TrimSpace(c.UnresolvedOwnerPolicy))
+	if c.UnresolvedOwnerPolicy == "" {
+		c.UnresolvedOwnerPolicy = UnresolvedOwnerDirect
+	}
+	switch c.UnresolvedOwnerPolicy {
+	case UnresolvedOwnerDirect, UnresolvedOwnerBlock:
+	default:
+		return fmt.Errorf("invalid unresolved_owner_policy %q (expected direct or block)", c.UnresolvedOwnerPolicy)
+	}
+
 	c.DNSUpstream = strings.TrimSpace(c.DNSUpstream)
 	if c.DNSUpstream == "" {
 		c.DNSUpstream = DefaultDNSUpstream
@@ -438,24 +637,19 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 		}
 	} else {
-		host, portStr, err := net.SplitHostPort(c.DNSUpstream)
-		if err != nil {
+		if _, _, err := net.SplitHostPort(c.DNSUpstream); err != nil {
 			// Allow bare IP or hostname without explicit port; default to :53.
 			bare := strings.Trim(c.DNSUpstream, "[]")
-			if bare == "" || strings.ContainsAny(bare, " \t/\\") {
+			if bare == "" || strings.ContainsAny(bare, " \t\r\n/\\@") {
 				return fmt.Errorf("invalid dns_upstream %q", c.DNSUpstream)
 			}
 			c.DNSUpstream = net.JoinHostPort(bare, "53")
-		} else {
-			if strings.TrimSpace(host) == "" {
-				return fmt.Errorf("invalid dns_upstream %q: empty host", c.DNSUpstream)
-			}
-			p, err := strconv.ParseUint(portStr, 10, 16)
-			if err != nil || p == 0 {
-				return fmt.Errorf("invalid dns_upstream %q: invalid port", c.DNSUpstream)
-			}
-			c.DNSUpstream = net.JoinHostPort(strings.TrimSpace(host), strconv.FormatUint(p, 10))
 		}
+		host, port, err := ValidateHostPort(c.DNSUpstream)
+		if err != nil {
+			return fmt.Errorf("invalid dns_upstream %q: %w", c.DNSUpstream, err)
+		}
+		c.DNSUpstream = net.JoinHostPort(host, strconv.FormatUint(uint64(port), 10))
 	}
 
 	for name, p := range c.Proxies {
@@ -466,15 +660,17 @@ func (c *Config) NormalizeAndValidate() error {
 		if p.Type != "socks5" && p.Type != "http" {
 			return fmt.Errorf("proxy %q: unsupported type %q (expected socks5 or http)", name, p.Type)
 		}
-		if _, _, err := net.SplitHostPort(p.Address); err != nil {
+		host, port, err := ValidateHostPort(p.Address)
+		if err != nil {
 			return fmt.Errorf("proxy %q: invalid address %q: %w", name, p.Address, err)
 		}
+		p.Address = net.JoinHostPort(host, strconv.FormatUint(uint64(port), 10))
 		c.Proxies[name] = p
 	}
 
 	c.SystemDNSMode = strings.ToLower(strings.TrimSpace(c.SystemDNSMode))
 	if c.SystemDNSMode == "" {
-		c.SystemDNSMode = SystemDNSSplit
+		c.SystemDNSMode = SystemDNSOff
 	}
 	switch c.SystemDNSMode {
 	case SystemDNSOff, SystemDNSSplit, SystemDNSProxyAll:
@@ -497,11 +693,19 @@ func (c *Config) NormalizeAndValidate() error {
 		return err
 	}
 
+	seenProfiles := make(map[string]struct{}, len(c.Profiles))
 	for i := range c.Profiles {
 		prof := &c.Profiles[i]
 		prof.Name = strings.TrimSpace(prof.Name)
 		if prof.Name == "" {
 			return fmt.Errorf("profile #%d: name cannot be empty", i+1)
+		}
+		if _, dup := seenProfiles[prof.Name]; dup {
+			return fmt.Errorf("duplicate profile name %q", prof.Name)
+		}
+		seenProfiles[prof.Name] = struct{}{}
+		if prof.Rules == nil {
+			prof.Rules = []Rule{}
 		}
 		if err := c.validateRules(prof.Rules, fmt.Sprintf("profile %q rule", prof.Name)); err != nil {
 			return err
@@ -529,6 +733,14 @@ func (c *Config) NormalizeAndValidate() error {
 func (c *Config) validateRules(rules []Rule, label string) error {
 	for i := range rules {
 		r := &rules[i]
+		if r.Processes == nil {
+			r.Processes = []string{}
+		}
+		for _, pt := range r.Ports {
+			if pt == 0 {
+				return fmt.Errorf("%s %q: invalid port 0 (expected 1-65535)", label, r.Name)
+			}
+		}
 		r.Action = Action(strings.ToLower(strings.TrimSpace(string(r.Action))))
 		switch r.Action {
 		case ActionDirect, ActionBlock:

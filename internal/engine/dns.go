@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -21,13 +22,16 @@ const (
 	// maxSafeUDPDNSPayload keeps synthetic UDP replies well inside a single Ethernet frame (IPv6+UDP = 48B).
 	// Responses exceeding this limit are returned with TC=1 so the client retries over TCP:53 (also proxied).
 	maxSafeUDPDNSPayload = 1400
+	maxDNSMessageSize    = 65535
 )
 
 // DNSQueryMeta holds minimal metadata extracted from a DNS query packet.
 type DNSQueryMeta struct {
-	TxID  uint16
-	QName string
-	QType uint16
+	TxID   uint16
+	QName  string
+	QType  uint16
+	QClass uint16
+	QDCount uint16
 }
 
 // ParseDNSQueryMeta safely parses the header and first question of a DNS query message.
@@ -51,11 +55,77 @@ func ParseDNSQueryMeta(payload []byte) (DNSQueryMeta, bool) {
 		return DNSQueryMeta{}, false
 	}
 	qtype := binary.BigEndian.Uint16(payload[nextOff : nextOff+2])
+	qclass := binary.BigEndian.Uint16(payload[nextOff+2 : nextOff+4])
 	return DNSQueryMeta{
-		TxID:  txID,
-		QName: name,
-		QType: qtype,
+		TxID:    txID,
+		QName:   name,
+		QType:   qtype,
+		QClass:  qclass,
+		QDCount: qdCount,
 	}, true
+}
+
+// ValidateDNSResponse strictly validates DNS response wire boundaries, QR flag,
+// question matching (when query is non-nil), and all resource record bounds.
+func ValidateDNSResponse(query, resp []byte) error {
+	if len(resp) < 12 {
+		return fmt.Errorf("dns response too short (%d bytes)", len(resp))
+	}
+	if len(resp) > maxDNSMessageSize {
+		return fmt.Errorf("dns response too large (%d bytes)", len(resp))
+	}
+	flags := binary.BigEndian.Uint16(resp[2:4])
+	if (flags & 0x8000) == 0 {
+		return fmt.Errorf("dns response missing QR=1 flag")
+	}
+
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	ns := int(binary.BigEndian.Uint16(resp[8:10]))
+	ar := int(binary.BigEndian.Uint16(resp[10:12]))
+
+	off := 12
+	var respQName string
+	var respQType, respQClass uint16
+	for i := 0; i < qd; i++ {
+		name, nextOff, ok := parseDNSName(resp, off)
+		if !ok || nextOff+4 > len(resp) {
+			return fmt.Errorf("dns response malformed question #%d", i)
+		}
+		if i == 0 {
+			respQName = name
+			respQType = binary.BigEndian.Uint16(resp[nextOff : nextOff+2])
+			respQClass = binary.BigEndian.Uint16(resp[nextOff+2 : nextOff+4])
+		}
+		off = nextOff + 4
+	}
+
+	if len(query) >= 12 {
+		if qMeta, ok := ParseDNSQueryMeta(query); ok {
+			if qd == 0 {
+				return fmt.Errorf("dns response missing question section")
+			}
+			if !strings.EqualFold(strings.TrimSuffix(respQName, "."), strings.TrimSuffix(qMeta.QName, ".")) ||
+				respQType != qMeta.QType || respQClass != qMeta.QClass {
+				return fmt.Errorf("dns response question mismatch: got %s/%d/%d, want %s/%d/%d",
+					respQName, respQType, respQClass, qMeta.QName, qMeta.QType, qMeta.QClass)
+			}
+		}
+	}
+
+	totalRR := an + ns + ar
+	for i := 0; i < totalRR; i++ {
+		_, nextOff, ok := parseDNSName(resp, off)
+		if !ok || nextOff+10 > len(resp) {
+			return fmt.Errorf("dns response malformed RR header #%d", i)
+		}
+		rdLen := int(binary.BigEndian.Uint16(resp[nextOff+8 : nextOff+10]))
+		off = nextOff + 10 + rdLen
+		if off > len(resp) {
+			return fmt.Errorf("dns response RR #%d extends past end of packet", i)
+		}
+	}
+	return nil
 }
 
 func parseDNSName(msg []byte, offset int) (string, int, bool) {
@@ -142,7 +212,7 @@ func QueryDNSOverTCP(
 	query []byte,
 	timeout time.Duration,
 ) ([]byte, error) {
-	if len(query) < 12 || len(query) > 0xFFFF {
+	if len(query) < 12 || len(query) > maxDNSMessageSize {
 		return nil, fmt.Errorf("invalid dns query length %d", len(query))
 	}
 	if timeout <= 0 {
@@ -180,8 +250,8 @@ func QueryDNSOverTCP(
 		return nil, fmt.Errorf("read tcp dns length: %w", err)
 	}
 	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if respLen < 12 {
-		return nil, fmt.Errorf("short tcp dns response (%d bytes)", respLen)
+	if respLen < 12 || respLen > maxDNSMessageSize {
+		return nil, fmt.Errorf("invalid tcp dns response length (%d bytes)", respLen)
 	}
 
 	resp := make([]byte, respLen)
@@ -190,6 +260,9 @@ func QueryDNSOverTCP(
 	}
 	if resp[0] != query[0] || resp[1] != query[1] {
 		return nil, fmt.Errorf("dns txid mismatch")
+	}
+	if err := ValidateDNSResponse(query, resp); err != nil {
+		return nil, fmt.Errorf("invalid tcp dns response: %w", err)
 	}
 	return resp, nil
 }
@@ -263,8 +336,22 @@ func QueryDNSOverDoH(
 	query []byte,
 	timeout time.Duration,
 ) ([]byte, error) {
-	if len(query) < 12 || len(query) > 0xFFFF {
-		return nil, fmt.Errorf("invalid dns query length %d", len(query))
+	resp, _, err := QueryDNSOverDoHWithMeta(ctx, client, dohURL, query, timeout)
+	return resp, err
+}
+
+// QueryDNSOverDoHWithMeta executes a single RFC 8484 DoH POST, strictly validating HTTP status,
+// Content-Type (application/dns-message), size limit (<=65535), and DNS message structure,
+// and returning the parsed HTTP Age duration for RFC 8484 §5.1 cache TTL accounting.
+func QueryDNSOverDoHWithMeta(
+	ctx context.Context,
+	client *http.Client,
+	dohURL string,
+	query []byte,
+	timeout time.Duration,
+) ([]byte, time.Duration, error) {
+	if len(query) < 12 || len(query) > maxDNSMessageSize {
+		return nil, 0, fmt.Errorf("invalid dns query length %d", len(query))
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -275,30 +362,49 @@ func QueryDNSOverDoH(
 
 	req, err := http.NewRequestWithContext(qctx, http.MethodPost, dohURL, bytes.NewReader(query))
 	if err != nil {
-		return nil, fmt.Errorf("build doh request: %w", err)
+		return nil, 0, fmt.Errorf("build doh request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("doh request: %w", err)
+		return nil, 0, fmt.Errorf("doh request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("doh http status %s", resp.Status)
+		return nil, 0, fmt.Errorf("doh http status %s", resp.Status)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+
+	mediaType, _, mtErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mtErr != nil || !strings.EqualFold(mediaType, "application/dns-message") {
+		return nil, 0, fmt.Errorf("doh unexpected content-type %q (want application/dns-message)", resp.Header.Get("Content-Type"))
+	}
+
+	// Read up to maxDNSMessageSize+1 to detect oversized responses (>65535 bytes).
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDNSMessageSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("read doh body: %w", err)
+		return nil, 0, fmt.Errorf("read doh body: %w", err)
 	}
-	if len(body) < 12 {
-		return nil, fmt.Errorf("short doh response (%d bytes)", len(body))
+	if len(body) > maxDNSMessageSize {
+		return nil, 0, fmt.Errorf("doh response exceeds maximum DNS message size (%d bytes)", maxDNSMessageSize)
 	}
+	if err := ValidateDNSResponse(query, body); err != nil {
+		return nil, 0, fmt.Errorf("invalid doh dns payload: %w", err)
+	}
+
+	// RFC 8484 §5.1: account for HTTP cache Age header when caching responses.
+	var age time.Duration
+	if rawAge := strings.TrimSpace(resp.Header.Get("Age")); rawAge != "" {
+		if sec, pErr := strconv.ParseUint(rawAge, 10, 32); pErr == nil {
+			age = time.Duration(sec) * time.Second
+		}
+	}
+
 	// Some DoH servers echo TxID=0 if requested; ensure TxID matches original query.
 	binary.BigEndian.PutUint16(body[0:2], binary.BigEndian.Uint16(query[0:2]))
-	return body, nil
+	return body, age, nil
 }
 
 // buildTruncatedDNSReply crafts a minimal valid TC=1 response from a large DNS response

@@ -137,19 +137,24 @@ func Attach(hwnd uintptr, cb Callbacks) *Controller {
 	c.origProc = orig
 
 	// Add system tray icon.
-	c.addOrUpdateTray(false)
+	c.addOrUpdateTray(false, "")
 	return c
 }
 
 // UpdateState updates the tray icon & tooltip to reflect running/stopped status.
 func (c *Controller) UpdateState(running bool) {
+	c.UpdateStatus(running, "")
+}
+
+// UpdateStatus updates the tray icon & tooltip, surfacing fatal engine errors when present.
+func (c *Controller) UpdateStatus(running bool, errMsg string) {
 	if c == nil {
 		return
 	}
-	c.addOrUpdateTray(running)
+	c.addOrUpdateTray(running, errMsg)
 }
 
-func (c *Controller) addOrUpdateTray(running bool) {
+func (c *Controller) addOrUpdateTray(running bool, errMsg string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -158,6 +163,8 @@ func (c *Controller) addOrUpdateTray(running bool) {
 	if running {
 		icon = c.iconActive
 		tip = "Mini-Proxifier - 代理接管运行中"
+	} else if errMsg != "" {
+		tip = "Mini-Proxifier - 引擎异常停止（请打开查看原因）"
 	}
 
 	var nid notifyIconDataW
@@ -249,7 +256,7 @@ func (c *Controller) showContextMenu() {
 		appendMenuItem(menu, mfString, cmdToggle, "启动代理接管")
 	}
 	appendMenuItem(menu, mfSeparator, 0, "")
-	appendMenuItem(menu, mfString, cmdQuit, "退出并卸载驱动")
+	appendMenuItem(menu, mfString, cmdQuit, "退出 Mini-Proxifier")
 
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -281,14 +288,13 @@ func (c *Controller) showContextMenu() {
 }
 
 func appendMenuItem(menu uintptr, flags uint32, id uintptr, text string) {
-	var textPtr uintptr
 	if text != "" {
-		p, err := syscall.UTF16PtrFromString(text)
-		if err == nil {
-			textPtr = uintptr(unsafe.Pointer(p))
+		if p, err := syscall.UTF16PtrFromString(text); err == nil {
+			_, _, _ = procAppendMenuW.Call(menu, uintptr(flags), id, uintptr(unsafe.Pointer(p)))
+			return
 		}
 	}
-	_, _, _ = procAppendMenuW.Call(menu, uintptr(flags), id, textPtr)
+	_, _, _ = procAppendMenuW.Call(menu, uintptr(flags), id, 0)
 }
 
 func subclassWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {

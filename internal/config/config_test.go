@@ -102,8 +102,15 @@ func TestSystemDNSSplitAndProfiles(t *testing.T) {
 	if err := cfg.NormalizeAndValidate(); err != nil {
 		t.Fatalf("default config validate failed: %v", err)
 	}
+	if cfg.EffectiveSystemDNSMode() != SystemDNSOff {
+		t.Fatalf("expected default system_dns_mode=off, got %q", cfg.EffectiveSystemDNSMode())
+	}
+	cfg.SystemDNSMode = SystemDNSSplit
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("split config validate failed: %v", err)
+	}
 	if cfg.EffectiveSystemDNSMode() != SystemDNSSplit {
-		t.Fatalf("expected default system_dns_mode=split, got %q", cfg.EffectiveSystemDNSMode())
+		t.Fatalf("expected system_dns_mode=split, got %q", cfg.EffectiveSystemDNSMode())
 	}
 
 	directCases := []string{

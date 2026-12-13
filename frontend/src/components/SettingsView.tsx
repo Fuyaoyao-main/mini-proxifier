@@ -1,12 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Globe, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
-import type { AppConfig, AppStatus, SystemDNSMode } from '../types';
-import { api } from '../api';
+import { Globe, ShieldAlert, ShieldCheck, Trash2, Wrench } from 'lucide-react';
+import type {
+  AppConfig,
+  AppStatus,
+  CleanupResult,
+  SystemDNSMode,
+  UnresolvedOwnerPolicy,
+} from '../types';
+import { api, formatBytes } from '../api';
 
 interface Props {
   config: AppConfig;
   status: AppStatus;
   onSaveConfig: (cfg: AppConfig, toastMsg: string) => Promise<void>;
+  onClearDiskLogs: () => Promise<void>;
+  onStatusUpdate: (st: AppStatus) => void;
   onToast: (msg: string) => void;
   onError: (msg: string) => void;
 }
@@ -15,6 +23,8 @@ export const SettingsView: React.FC<Props> = ({
   config,
   status,
   onSaveConfig,
+  onClearDiskLogs,
+  onStatusUpdate,
   onToast,
   onError,
 }) => {
@@ -23,22 +33,28 @@ export const SettingsView: React.FC<Props> = ({
   const [sniffSNI, setSniffSNI] = useState(config.sniff_sni);
   const [sniffTimeout, setSniffTimeout] = useState(String(config.sniff_timeout_ms));
   const [logLevel, setLogLevel] = useState(config.log_level);
+  const [persistConnLogs, setPersistConnLogs] = useState(Boolean(config.persist_connection_logs));
   const [closeToTray, setCloseToTray] = useState(config.close_to_tray !== false);
   const [disableSysProxy, setDisableSysProxy] = useState(!!config.disable_system_proxy);
   const [restoreSysProxy, setRestoreSysProxy] = useState(config.restore_system_proxy_on_stop !== false);
   const [blockQUIC, setBlockQUIC] = useState(config.block_quic_for_proxy !== false);
   const [blockUDP, setBlockUDP] = useState(config.block_udp_for_proxy !== false);
   const [proxyDNS, setProxyDNS] = useState(config.proxy_dns_for_proxy !== false);
+  const [unresolvedPolicy, setUnresolvedPolicy] = useState<UnresolvedOwnerPolicy>(
+    config.unresolved_owner_policy || 'direct'
+  );
+  const [strictDualStack, setStrictDualStack] = useState(Boolean(config.strict_dual_stack));
   const [dnsUpstream, setDnsUpstream] = useState(
     config.dns_upstream || 'https://cloudflare-dns.com/dns-query'
   );
-  const [systemDNSMode, setSystemDNSMode] = useState<SystemDNSMode>(config.system_dns_mode || 'split');
+  const [systemDNSMode, setSystemDNSMode] = useState<SystemDNSMode>(config.system_dns_mode || 'off');
   const [systemDNSProxy, setSystemDNSProxy] = useState(config.system_dns_proxy || '');
   const [directDomainsText, setDirectDomainsText] = useState(
     (config.system_dns_direct_domains || []).join(', ')
   );
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const [lastCleanup, setLastCleanup] = useState<CleanupResult | null>(null);
 
   const proxyKeys = useMemo(() => Object.keys(config.proxies || {}).sort(), [config.proxies]);
 
@@ -48,14 +64,17 @@ export const SettingsView: React.FC<Props> = ({
     setSniffSNI(config.sniff_sni);
     setSniffTimeout(String(config.sniff_timeout_ms));
     setLogLevel(config.log_level);
+    setPersistConnLogs(Boolean(config.persist_connection_logs));
     setCloseToTray(config.close_to_tray !== false);
     setDisableSysProxy(!!config.disable_system_proxy);
     setRestoreSysProxy(config.restore_system_proxy_on_stop !== false);
     setBlockQUIC(config.block_quic_for_proxy !== false);
     setBlockUDP(config.block_udp_for_proxy !== false);
     setProxyDNS(config.proxy_dns_for_proxy !== false);
+    setUnresolvedPolicy(config.unresolved_owner_policy || 'direct');
+    setStrictDualStack(Boolean(config.strict_dual_stack));
     setDnsUpstream(config.dns_upstream || 'https://cloudflare-dns.com/dns-query');
-    setSystemDNSMode(config.system_dns_mode || 'split');
+    setSystemDNSMode(config.system_dns_mode || 'off');
     setSystemDNSProxy(config.system_dns_proxy || '');
     setDirectDomainsText((config.system_dns_direct_domains || []).join(', '));
   }, [config]);
@@ -93,12 +112,15 @@ export const SettingsView: React.FC<Props> = ({
           sniff_sni: sniffSNI,
           sniff_timeout_ms: timeoutNum,
           log_level: logLevel,
+          persist_connection_logs: persistConnLogs,
           close_to_tray: closeToTray,
           disable_system_proxy: disableSysProxy,
           restore_system_proxy_on_stop: restoreSysProxy,
           block_quic_for_proxy: blockQUIC,
           block_udp_for_proxy: blockUDP,
           proxy_dns_for_proxy: proxyDNS,
+          unresolved_owner_policy: unresolvedPolicy,
+          strict_dual_stack: strictDualStack,
           dns_upstream: cleanedDNS || 'https://cloudflare-dns.com/dns-query',
           system_dns_mode: systemDNSMode,
           system_dns_proxy: systemDNSProxy,
@@ -111,9 +133,22 @@ export const SettingsView: React.FC<Props> = ({
     }
   };
 
+  const handleEnableTimedDiagnostic = async () => {
+    const until = Date.now() + 15 * 60 * 1000;
+    try {
+      await onSaveConfig(
+        { ...config, diagnostic_until_ms: until },
+        '已临时开启 15 分钟磁盘明细诊断日志（到期自动停止写入访问目标）'
+      );
+    } catch {
+      // handled by onSaveConfig
+    }
+  };
+
   const handleRelaunchAdmin = async () => {
     try {
       await api.relaunchAdmin();
+      onToast('已发起管理员提权重启，等待新实例确认就绪...');
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     }
@@ -121,15 +156,29 @@ export const SettingsView: React.FC<Props> = ({
 
   const handleEmergencyCleanup = async () => {
     setCleaning(true);
+    setLastCleanup(null);
     try {
-      await api.emergencyCleanup();
-      onToast('已停止拦截引擎并清理 WinDivert 驱动服务');
+      const res = await api.emergencyCleanup();
+      if (res.status) {
+        onStatusUpdate(res.status);
+      }
+      if (res.cleanup) {
+        setLastCleanup(res.cleanup);
+      }
+      if (res.ok) {
+        onToast(res.output || '拦截引擎已停止且 WinDivert 驱动服务已确认注销');
+      } else {
+        onError(res.error || res.output || '驱动清理未完全成功，请查看具体失败步骤');
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
       setCleaning(false);
     }
   };
+
+  const diagnosticActive =
+    Boolean(config.diagnostic_until_ms) && (config.diagnostic_until_ms || 0) > Date.now();
 
   return (
     <div className="view-container">
@@ -145,36 +194,38 @@ export const SettingsView: React.FC<Props> = ({
       <div className="settings-scroll">
         <form id="settings-form" onSubmit={handleSave}>
           <section className="settings-section">
-            <h2>系统代理接管与浏览器优化</h2>
+            <h2>Windows 手动代理守卫与协议防泄露</h2>
 
             <div className="setting-row">
               <div className="setting-info">
                 <div className="setting-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Globe size={15} color={status.sys_proxy_enabled ? 'var(--amber)' : 'var(--emerald)'} />
-                  当前 Windows 系统代理状态
+                  当前 Windows 手动代理开关（HKCU ProxyEnable）状态
                 </div>
                 <div className="setting-desc mono">
                   {status.sys_proxy_enabled
                     ? `已开启 (${status.sys_proxy_server || '手动代理'})`
-                    : '已关闭（浏览器与系统应用默认直连，由 Mini-Proxifier 规则表统一接管）'}
+                    : '已关闭（不使用 Windows WinINet 手动代理开关）'}
                   {status.sys_proxy_guard_active &&
-                    ` · 接管守卫运行中（已压制外部改写 ${status.sys_proxy_suppressed} 次）`}
+                    ` · 守卫运行中（已压制外部改写 ${status.sys_proxy_suppressed} 次）`}
+                  {status.sys_proxy_conflict && ` · 冲突提示：${status.sys_proxy_conflict}`}
+                  {status.sys_proxy_error && ` · 错误：${status.sys_proxy_error}`}
                 </div>
               </div>
               <span className={`tag ${status.sys_proxy_guard_active ? 'tag-proxy' : status.sys_proxy_enabled ? 'tag-warn' : 'tag-direct'}`}>
                 {status.sys_proxy_guard_active
-                  ? '接管守卫中'
+                  ? '守卫运行中'
                   : status.sys_proxy_enabled
-                  ? '系统代理开启'
-                  : '系统直连'}
+                  ? '手动代理开启'
+                  : '手动代理关闭'}
               </span>
             </div>
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">自动禁用系统代理（接管模式）</div>
+                <div className="setting-name">自动禁用 Windows 手动代理开关（守卫模式）</div>
                 <div className="setting-desc">
-                  引擎启动后自动关闭 Windows「使用代理服务器」并实时守卫注册表，防止上游代理软件启动时重新勾上；便于将全部进程分流统一收口在 Mini-Proxifier 规则表中
+                  仅作用于 Windows「手动代理服务器开关（ProxyEnable）」（不修改 PAC 自动脚本或网卡配置）。引擎确认收包就绪并完成注册表监听注册后，才会关闭该开关，防止上游代理客户端重启时重新勾上。
                 </div>
               </div>
               <label className="switch">
@@ -189,9 +240,9 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row" style={{ opacity: disableSysProxy ? 1 : 0.55 }}>
               <div className="setting-info">
-                <div className="setting-name">停止或退出时恢复原系统代理</div>
+                <div className="setting-name">停止或退出时恢复原手动代理开关</div>
                 <div className="setting-desc">
-                  关闭接管模式、停止引擎或退出程序时，如果启动前 Windows 系统代理原本是开启状态，则自动将其还原
+                  仅在本次由 Mini-Proxifier 关闭且期间 ProxyServer 未被其他程序改写时自动恢复；若检测到外部并发修改了代理服务器地址，将给出冲突提示而不会盲目重新启用。
                 </div>
               </div>
               <label className="switch">
@@ -207,9 +258,9 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">对代理进程自动阻断 UDP 443（QUIC）</div>
+                <div className="setting-name">对代理进程阻断 UDP 443（QUIC）</div>
                 <div className="setting-desc">
-                  自动丢弃命中代理或阻断规则进程的 UDP 443 流量，让 Chrome / Electron 秒级无感回退至 TCP 443 走代理与 SNI 域名分流；直连进程（如 Edge）保持原生 HTTP/3 不受影响
+                  仅对命中「代理」动作的进程丢弃公网 UDP 443，促使浏览器回退至 TCP 443 走代理与 SNI 嗅探（显式「阻断」规则始终生效，不受此开关关闭影响）。
                 </div>
               </div>
               <label className="switch">
@@ -224,9 +275,9 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">对代理进程阻断公网 UDP（防 WebRTC 泄露）</div>
+                <div className="setting-name">对代理进程阻断公网非 DNS UDP（缓解 WebRTC 泄露）</div>
                 <div className="setting-desc">
-                  丢弃命中代理或阻断规则进程的非 DNS 公网 UDP 流量（如 WebRTC STUN/TURN 3478/19302 等端口），彻底阻止真实 IPv4/IPv6 通过 WebRTC 直连泄露；局域网内网与直连进程不受影响
+                  对命中「代理」动作的进程丢弃公网非 53 UDP（如 STUN/TURN 3478/19302），降低 WebRTC UDP 直连泄露风险；局域网控制协议与直连规则进程放行（显式「阻断」规则始终优先）。
                 </div>
               </div>
               <label className="switch">
@@ -241,9 +292,9 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">对代理进程接管 DNS（防 DNS 泄露）</div>
+                <div className="setting-name">对代理进程接管 UDP/TCP 53 DNS</div>
                 <div className="setting-desc">
-                  拦截命中代理规则进程的出站 UDP/TCP 53 DNS 查询（含运营商与路由器 DNS），直接经由其匹配代理以 TCP 转发至远程上游 DNS 解析并回注响应；直连进程保持本机 DNS 零介入
+                  拦截命中「代理」规则进程的出站 53 端口 DNS 查询，经匹配代理转发至远程上游 DNS；直连进程继续使用本机原 DNS 服务器。
                 </div>
               </div>
               <label className="switch">
@@ -260,7 +311,7 @@ export const SettingsView: React.FC<Props> = ({
               <div className="setting-info">
                 <div className="setting-name">远程上游 DNS 服务器（支持 DoH / TCP）</div>
                 <div className="setting-desc">
-                  推荐使用 <strong>https://cloudflare-dns.com/dns-query</strong>（DoH 443 端口复用长连接，可防止上游代理劫持 53 端口）；也兼容传统 TCP DNS 如 1.1.1.1:53
+                  默认 <strong>https://cloudflare-dns.com/dns-query</strong>（RFC 8484 DoH，严格校验响应类型与报文边界）；也支持 TCP DNS 如 1.1.1.1:53。当上游代理或远端 DNS 不可达时，被接管的 DNS 查询会超时失败。
                 </div>
               </div>
               <input
@@ -276,18 +327,16 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">系统 DNS 服务（Windows Dnscache / svchost.exe）防泄露</div>
+                <div className="setting-name">Windows 共享 DNS 服务（svchost.exe / Dnscache）接管（默认关闭）</div>
                 <div className="setting-desc">
-                  解决 Go / Electron / Git / SSH / Steam 等桌面进程通过系统服务解析域名导致的本地 DNS 泄露：
-                  <strong>智能分流</strong>仅放行国内常见与局域网后缀走本地 DNS，其余全部走代理远程解析；
-                  <strong>全部代理</strong>则 100% 走远程 DNS 零本地查询
+                  <strong>影响范围提示</strong>：由于 Windows 共享解析服务无法按原始发起进程区分调用者，开启后会改变<strong>所有使用系统 DNS 服务的应用</strong>的查询去向（经由下方选定代理发往远程上游 DNS；若代理不可用，对应域名解析会受影响）。UDP 与 TCP 回退共用同一逐条域名判定逻辑。
                 </div>
               </div>
               <div className="segmented">
                 {(
                   [
-                    ['off', '关闭'],
-                    ['split', '智能分流 (推荐)'],
+                    ['off', '关闭（默认）'],
+                    ['split', '智能分流'],
                     ['proxy_all', '全部代理'],
                   ] as const
                 ).map(([val, label]) => (
@@ -305,9 +354,9 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row" style={{ opacity: systemDNSMode !== 'off' ? 1 : 0.55 }}>
               <div className="setting-info">
-                <div className="setting-name">系统 DNS 代理通道</div>
+                <div className="setting-name">共享 DNS 代理通道</div>
                 <div className="setting-desc">
-                  接管 Windows Dnscache 查询时使用的上游代理节点（留空则自动选用默认代理或首个可用代理）
+                  接管 Windows Dnscache 查询时使用的上游代理节点（留空则选用默认代理或按名称首项）
                 </div>
               </div>
               <select
@@ -329,9 +378,9 @@ export const SettingsView: React.FC<Props> = ({
             {systemDNSMode === 'split' && (
               <div className="setting-row">
                 <div className="setting-info">
-                  <div className="setting-name">智能分流·国内直连豁免后缀（可选）</div>
+                  <div className="setting-name">智能分流·本地直连豁免后缀（可选）</div>
                   <div className="setting-desc">
-                    逗号分隔域名后缀（如 cn, qq.com, baidu.com）；留空则自动使用内置权威国内后缀表，内网与局域网主机名始终直连
+                    逗号分隔域名后缀（如 cn, qq.com, baidu.com）；留空则使用内置国内后缀表。单标签主机名与 .lan/.local/.internal 等内网后缀在 UDP 与 TCP 路径下均保持本地直连。
                   </div>
                 </div>
                 <input
@@ -347,7 +396,49 @@ export const SettingsView: React.FC<Props> = ({
           </section>
 
           <section className="settings-section">
-            <h2>拦截引擎与流量识别</h2>
+            <h2>拦截引擎、归属策略与日志隐私</h2>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">无法解析进程归属（未知 PID）时的处理策略</div>
+                <div className="setting-desc">
+                  少数极短生命周期连接在首包到达时可能尚未查到所属 PID（累计未归属次数：{status.unresolved_owner_count || 0}）。默认放行直连以保障兼容性；如需更严格约束可改为阻断（注意可能误伤极短连接）。
+                </div>
+              </div>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={unresolvedPolicy === 'direct' ? 'active' : ''}
+                  onClick={() => setUnresolvedPolicy('direct')}
+                >
+                  直连放行（默认）
+                </button>
+                <button
+                  type="button"
+                  className={unresolvedPolicy === 'block' ? 'active' : ''}
+                  onClick={() => setUnresolvedPolicy('block')}
+                >
+                  阻断（严格）
+                </button>
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-info">
+                <div className="setting-name">严格双栈模式（IPv6 监听失败时拒绝启动）</div>
+                <div className="setting-desc">
+                  默认关闭：若本机 IPv6 监听不可用，自动把 WinDivert 过滤器收窄为 IPv4-only 并弹出警示，避免 IPv6 流量黑洞；开启后若缺少 IPv6 监听则直接拒绝启动。
+                </div>
+              </div>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={strictDualStack}
+                  onChange={(e) => setStrictDualStack(e.target.checked)}
+                />
+                <span className="switch-track" />
+              </label>
+            </div>
 
             <div className="setting-row">
               <div className="setting-info">
@@ -369,9 +460,9 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">局域网与私网地址自动直连</div>
+                <div className="setting-name">局域网与私网地址自动直连（代理动作适用）</div>
                 <div className="setting-desc">
-                  绕过 127.0.0.1、10.x、172.16.x、192.168.x 等内网目标，彻底避免回环死循环
+                  代理动作下自动绕过 127.0.0.1、10.x、172.16.x、192.168.x 等私网目标，避免回环；显式「阻断」规则仍优先执行。
                 </div>
               </div>
               <label className="switch">
@@ -388,7 +479,7 @@ export const SettingsView: React.FC<Props> = ({
               <div className="setting-info">
                 <div className="setting-name">TLS SNI / HTTP Host 域名嗅探</div>
                 <div className="setting-desc">
-                  自动从首包提取明文域名交给上游代理远程解析 DNS，彻底绕开本地 DNS 污染
+                  从首包增量提取完整合法域名交给上游代理远程解析 DNS，未确认完整主机名时回退原目标 IP，且完整回放字节。
                 </div>
               </div>
               <label className="switch">
@@ -421,24 +512,41 @@ export const SettingsView: React.FC<Props> = ({
 
             <div className="setting-row">
               <div className="setting-info">
-                <div className="setting-name">日志详细程度</div>
-                <div className="setting-desc">调试模式会额外记录每一条直连（DIRECT）明细</div>
+                <div className="setting-name">日志详细程度与磁盘隐私保护</div>
+                <div className="setting-desc">
+                  默认仅将启停、规则摘要、警告与错误写入磁盘（单文件 5MB 自动轮换，最多保留 1 份备份），<strong>不持久记录访问域名</strong>；面板实时日志仅存内存。需要排查问题时可开启 15 分钟限时诊断。
+                </div>
               </div>
-              <div className="segmented">
-                <button
-                  type="button"
-                  className={logLevel === 'info' ? 'active' : ''}
-                  onClick={() => setLogLevel('info')}
-                >
-                  标准 (info)
-                </button>
-                <button
-                  type="button"
-                  className={logLevel === 'debug' ? 'active' : ''}
-                  onClick={() => setLogLevel('debug')}
-                >
-                  详细 (debug)
-                </button>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={logLevel === 'info' ? 'active' : ''}
+                    onClick={() => setLogLevel('info')}
+                  >
+                    标准 (info)
+                  </button>
+                  <button
+                    type="button"
+                    className={logLevel === 'debug' ? 'active' : ''}
+                    onClick={() => setLogLevel('debug')}
+                  >
+                    详细 (debug)
+                  </button>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <button type="button" className="btn btn-sm" onClick={handleEnableTimedDiagnostic}>
+                    {diagnosticActive ? '诊断记录已启用（再续 15 分钟）' : '临时记录访问明细（15 分钟）'}
+                  </button>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={persistConnLogs}
+                      onChange={(e) => setPersistConnLogs(e.target.checked)}
+                    />
+                    长期写盘明细
+                  </label>
+                </div>
               </div>
             </div>
           </section>
@@ -449,7 +557,7 @@ export const SettingsView: React.FC<Props> = ({
               <div className="setting-info">
                 <div className="setting-name">点击关闭按钮时最小化到系统托盘</div>
                 <div className="setting-desc">
-                  隐藏主窗口并在右下角托盘静默运行；需要彻底退出并卸载驱动时，可右键托盘图标选择「退出并卸载驱动」
+                  隐藏主窗口并在右下角托盘静默运行；需要彻底退出时，可右键托盘图标选择「退出 Mini-Proxifier」。
                 </div>
               </div>
               <label className="switch">
@@ -483,7 +591,15 @@ export const SettingsView: React.FC<Props> = ({
                 )}
               </div>
               <div className="setting-desc mono">
-                PID {status.pid} · 驱动文件 {status.windivert_ready ? 'WinDivert.dll + WinDivert64.sys 已就绪' : '缺失驱动文件'}
+                PID {status.pid} · 配置版本 已保存 v{status.saved_config_version || status.config_version || 1} / 已生效 v{status.applied_config_version || 0}
+                <br />
+                驱动状态：{status.windivert_ready ? 'WinDivert.dll + WinDivert64.sys 已就绪（受控绝对路径加载）' : status.windivert_error || '缺失驱动文件'}
+                {(status.send_errors || 0) > 0 && (
+                  <>
+                    <br />
+                    发包错误计数：{status.send_errors}（最近：{status.last_send_error}）
+                  </>
+                )}
               </div>
             </div>
             {!status.is_admin && (
@@ -495,20 +611,31 @@ export const SettingsView: React.FC<Props> = ({
 
           <div className="setting-row">
             <div className="setting-info">
-              <div className="setting-name">配置文件与日志位置</div>
+              <div className="setting-name">配置文件与磁盘日志位置</div>
               <div className="setting-desc mono">
                 配置：{status.config_path}
                 <br />
-                日志：{status.log_path || '未启用文件落盘'}
+                日志：{status.log_path || '未启用文件落盘'}（当前占用 {formatBytes(status.disk_log_size_bytes || 0)}）
               </div>
             </div>
+            {status.log_path && (
+              <button type="button" className="btn" onClick={onClearDiskLogs}>
+                <Trash2 size={14} />
+                删除磁盘日志
+              </button>
+            )}
           </div>
 
           <div className="setting-row">
             <div className="setting-info">
-              <div className="setting-name">WinDivert 驱动急救卸载</div>
+              <div className="setting-name">WinDivert 驱动急救卸载（独立于常规停止）</div>
               <div className="setting-desc">
-                立即停止拦截引擎并调用系统服务管理器卸载残留 WinDivert 驱动，无需重启电脑即可恢复默认网络栈
+                常规停止仅释放本程序自身句柄；仅当需要强制停止并注销共享 WinDivert 系统服务时使用此操作。每一步停止、系统代理恢复与服务注销结果均会如实回报，绝不掩盖失败。
+                {lastCleanup && (
+                  <div className="mono" style={{ marginTop: 6, color: lastCleanup.ok ? 'var(--emerald)' : 'var(--rose)' }}>
+                    [{lastCleanup.ok ? '已确认完成' : '存在失败步骤'}] 引擎停止: {lastCleanup.engine_stopped ? 'OK' : `FAIL (${lastCleanup.engine_stop_error})`} | 系统代理恢复: {lastCleanup.sys_proxy_restored ? 'OK' : `FAIL (${lastCleanup.sys_proxy_error})`} | 驱动停止: {lastCleanup.driver?.stopped ? 'OK' : 'FAIL'} | 驱动注销: {lastCleanup.driver?.deleted ? 'OK' : lastCleanup.driver?.marked_for_delete ? '待删（被占用）' : 'FAIL'}
+                  </div>
+                )}
               </div>
             </div>
             <button

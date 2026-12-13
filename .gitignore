@@ -4,6 +4,7 @@ config.json
 
 # Compiled binaries & third-party WinDivert drivers
 *.exe
+*.exe~
 *.dll
 *.sys
 *.syso

@@ -19,12 +19,14 @@ import {
 } from 'lucide-react';
 import type { ActionType, AppConfig, Rule, RuleProfile, RunningProcess, SystemDNSMode } from '../types';
 import { api } from '../api';
+import { parseRulePortsStrict } from '../utils/ports';
 
 interface Props {
   config: AppConfig;
   initialNewRuleProc?: string | null;
   onClearInitialProc: () => void;
   onSaveConfig: (cfg: AppConfig, toastMsg: string) => Promise<void>;
+  onError: (msg: string) => void;
 }
 
 const SAFE_WINDOWS_SYSTEM_PROCS = [
@@ -62,6 +64,7 @@ export const RulesView: React.FC<Props> = ({
   initialNewRuleProc,
   onClearInitialProc,
   onSaveConfig,
+  onError,
 }) => {
   // Currently viewed/edited profile tab (clicking a tab only switches the viewing page;
   // applying it to the live engine requires clicking the explicit "确定切换并启用" button).
@@ -102,12 +105,13 @@ export const RulesView: React.FC<Props> = ({
 
   // Whitelist mode generator modal state
   const [wlModalOpen, setWlModalOpen] = useState(false);
-  const [wlProfileName, setWlProfileName] = useState('严格白名单（仅国内直连）');
+  const [wlProfileName, setWlProfileName] = useState('白名单模式（指定进程直连）');
   const [wlProxyKey, setWlProxyKey] = useState('');
   const [wlBypassProcs, setWlBypassProcs] = useState('');
   const [wlDirectProcs, setWlDirectProcs] = useState('');
+  const [wlPreservedPortRules, setWlPreservedPortRules] = useState<Rule[]>([]);
   const [wlIncludeWinCore, setWlIncludeWinCore] = useState(true);
-  const [wlSystemDNSMode, setWlSystemDNSMode] = useState<SystemDNSMode>('split');
+  const [wlSystemDNSMode, setWlSystemDNSMode] = useState<SystemDNSMode>('off');
   const [wlAutoBackup, setWlAutoBackup] = useState(true);
 
   const proxyKeys = useMemo(() => Object.keys(config.proxies || {}).sort(), [config.proxies]);
@@ -137,14 +141,14 @@ export const RulesView: React.FC<Props> = ({
   // If no profiles exist or we are viewing the currently active profile, edits apply live (and stay synced to the active profile).
   const isViewingActive = !viewingProfile || viewingProfile.name === config.active_profile;
 
-  const displayedRules = isViewingActive ? config.rules : viewingProfile.rules;
+  const displayedRules = isViewingActive ? config.rules || [] : viewingProfile.rules || [];
   const displayedDefaultAction = isViewingActive ? config.default_action : viewingProfile.default_action;
   const displayedDefaultProxy = isViewingActive
     ? config.default_proxy || ''
     : viewingProfile.default_proxy || '';
   const displayedSystemDNSMode: SystemDNSMode = isViewingActive
-    ? config.system_dns_mode || 'split'
-    : viewingProfile.system_dns_mode || config.system_dns_mode || 'split';
+    ? config.system_dns_mode || 'off'
+    : viewingProfile.system_dns_mode || config.system_dns_mode || 'off';
 
   const activeIsWhitelist = config.default_action === 'proxy';
   const displayedIsWhitelist = displayedDefaultAction === 'proxy';
@@ -157,7 +161,7 @@ export const RulesView: React.FC<Props> = ({
       if (config.active_profile && profiles.some((p) => p.name === config.active_profile)) {
         setViewingProfileName(config.active_profile);
       }
-      openCreateModal(initialNewRuleProc, config.rules.length);
+      openCreateModal(initialNewRuleProc, (config.rules || []).length);
       onClearInitialProc();
     }
   }, [initialNewRuleProc]);
@@ -340,12 +344,12 @@ export const RulesView: React.FC<Props> = ({
     setProfileName(
       viewingProfile?.name ||
         config.active_profile ||
-        (displayedIsWhitelist ? '严格白名单（仅国内直连）' : '日常按需代理')
+        (displayedIsWhitelist ? '白名单模式（指定进程直连）' : '日常按需代理')
     );
     setProfileDesc(
       viewingProfile?.description ||
         (displayedIsWhitelist
-          ? '默认全局走代理，仅白名单内的本地代理与国内软件直连'
+          ? '默认走代理，仅白名单内的本地代理客户端与指定进程直连'
           : '默认直连，仅命中规则列表的程序走代理')
     );
     setProfileBindDNS(true);
@@ -412,27 +416,38 @@ export const RulesView: React.FC<Props> = ({
   };
 
   const openWhitelistWizard = () => {
-    const bypassSet = new Set<string>(['nano.exe', 'Proxifier.exe']);
+    const bypassSet = new Set<string>(['clash-verge.exe', 'mihomo.exe', 'v2rayN.exe']);
     const directSet = new Set<string>();
-    for (const r of config.rules) {
+    const portConstrained: Rule[] = [];
+    for (const r of config.rules || []) {
       if (r.action !== 'direct' || r.enabled === false) continue;
+      // Preserve port-restricted direct rules intact so the wizard never silently widens them to all ports.
+      if (r.ports && r.ports.length > 0) {
+        portConstrained.push({
+          ...r,
+          processes: [...(r.processes || [])],
+          ports: [...r.ports],
+        });
+        continue;
+      }
       if (/bypass|proxy|local/i.test(r.name)) {
         (r.processes || []).forEach((p) => bypassSet.add(p));
       } else {
         (r.processes || []).forEach((p) => directSet.add(p));
       }
     }
-    if (directSet.size === 0) {
+    if (directSet.size === 0 && portConstrained.length === 0) {
       directSet.add('msedge.exe');
       directSet.add('msedge_proxy.exe');
       directSet.add('msedge_pwa_launcher.exe');
     }
-    setWlProfileName('严格白名单（仅国内直连）');
+    setWlProfileName('白名单模式（指定进程直连）');
     setWlProxyKey(config.default_proxy || config.system_dns_proxy || proxyKeys[0] || '');
     setWlBypassProcs(Array.from(bypassSet).join(', '));
     setWlDirectProcs(Array.from(directSet).join(', '));
+    setWlPreservedPortRules(portConstrained);
     setWlIncludeWinCore(true);
-    setWlSystemDNSMode(config.system_dns_mode || 'split');
+    setWlSystemDNSMode(config.system_dns_mode || 'off');
     setWlAutoBackup(!config.active_profile || !profiles.some((p) => p.name === config.active_profile));
     setWlModalOpen(true);
   };
@@ -468,9 +483,16 @@ export const RulesView: React.FC<Props> = ({
         action: 'direct',
       });
     }
+    for (const pr of wlPreservedPortRules) {
+      newRules.push({
+        ...pr,
+        processes: [...(pr.processes || [])],
+        ports: pr.ports ? [...pr.ports] : undefined,
+      });
+    }
     if (directList.length > 0) {
       newRules.push({
-        name: 'DomesticDirectWhitelist',
+        name: 'DirectProcessWhitelist',
         enabled: true,
         processes: directList,
         action: 'direct',
@@ -478,24 +500,24 @@ export const RulesView: React.FC<Props> = ({
     }
 
     const nextProfiles = [...profiles];
-    if (wlAutoBackup && config.rules.length > 0) {
+    if (wlAutoBackup && (config.rules || []).length > 0) {
       const backupName = config.active_profile || '日常按需代理';
       if (!nextProfiles.some((p) => p.name === backupName)) {
         nextProfiles.push({
           name: backupName,
           description: '自动备份：切换白名单模式前的规则快照',
-          rules: cloneRules(config.rules),
+          rules: cloneRules(config.rules || []),
           default_action: config.default_action,
           ...(config.default_action === 'proxy' ? { default_proxy: config.default_proxy } : {}),
-          system_dns_mode: config.system_dns_mode || 'split',
+          system_dns_mode: config.system_dns_mode || 'off',
         });
       }
     }
 
-    const targetName = wlProfileName.trim() || '严格白名单（仅国内直连）';
+    const targetName = wlProfileName.trim() || '白名单模式（指定进程直连）';
     const wlProfile: RuleProfile = {
       name: targetName,
-      description: '白名单模式：默认全部程序走代理，仅放行本地代理客户端与指定国内直连程序',
+      description: '白名单模式：默认未命中规则的程序走代理，仅放行本地代理客户端与指定直连进程（不做目标地域判断）',
       rules: newRules,
       default_action: 'proxy',
       default_proxy: wlProxyKey,
@@ -542,16 +564,17 @@ export const RulesView: React.FC<Props> = ({
       .split(/[,，;；\n]/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const ports = portsText
-      .split(/[,，;；\s]/)
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
+    const parsedPorts = parseRulePortsStrict(portsText);
+    if (parsedPorts.error) {
+      onError(parsedPorts.error);
+      return;
+    }
 
     const newRule: Rule = {
       name: name.trim() || (procs[0] ? procs[0].replace(/\.exe$/i, '') : 'Rule'),
       enabled,
       processes: procs,
-      ...(ports.length > 0 ? { ports } : {}),
+      ...(parsedPorts.ports && parsedPorts.ports.length > 0 ? { ports: parsedPorts.ports } : {}),
       action,
       ...(action === 'proxy' ? { proxy: proxyKey } : {}),
     };
@@ -680,7 +703,7 @@ export const RulesView: React.FC<Props> = ({
             className="btn"
             disabled={proxyKeys.length === 0}
             onClick={openWhitelistWizard}
-            title="新建全局代理 + 仅允许特定国内程序直连的白名单方案"
+            title="新建默认走代理 + 指定进程直连的白名单方案"
           >
             <ShieldCheck size={15} />
             新建白名单方案
@@ -713,12 +736,12 @@ export const RulesView: React.FC<Props> = ({
                   type="button"
                   className={`profile-chip ${isViewing ? 'viewing' : ''} ${isActive ? 'is-active' : ''}`}
                   onClick={() => setViewingProfileName(prof.name)}
-                  title={`点击查看并编辑「${prof.name}」的规则（${prof.rules.length} 条）· 不会立即切换模式`}
+                  title={`点击查看并编辑「${prof.name}」的规则（${(prof.rules || []).length} 条）· 不会立即切换模式`}
                 >
                   {isActive && <span className="profile-live-dot" title="当前引擎正在运行此方案" />}
                   <span>{prof.name}</span>
                   <span className="profile-chip-meta">
-                    {wl ? '白名单' : '按需'} · {prof.rules.length}
+                    {wl ? '白名单' : '按需'} · {(prof.rules || []).length}
                   </span>
                   {isActive && <span className="profile-live-pill">生效中</span>}
                   <span
@@ -1196,7 +1219,7 @@ export const RulesView: React.FC<Props> = ({
                   <input
                     className="input"
                     required
-                    placeholder="例如：日常按需代理 / 严格白名单（仅国内直连）"
+                    placeholder="例如：日常按需代理 / 白名单模式（指定进程直连）"
                     value={profileName}
                     onChange={(e) => setProfileName(e.target.value)}
                     autoFocus
@@ -1248,7 +1271,7 @@ export const RulesView: React.FC<Props> = ({
         <div className="modal-backdrop" onClick={() => setWlModalOpen(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>新建白名单方案（仅允许特定程序直连）</h3>
+              <h3>新建白名单方案（指定进程直连）</h3>
               <button type="button" className="btn btn-ghost btn-icon" onClick={() => setWlModalOpen(false)}>
                 <X size={16} />
               </button>
@@ -1299,7 +1322,7 @@ export const RulesView: React.FC<Props> = ({
 
                 <div className="form-field">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label className="form-label">允许国内直连的白名单程序（逗号分隔，其余全部走代理）</label>
+                    <label className="form-label">指定直连的白名单进程（按进程匹配，不做目标地域判断；其余未命中进程走代理）</label>
                     <button type="button" className="btn btn-sm" onClick={() => openProcessPicker('whitelist')}>
                       <Cpu size={13} />
                       从运行中进程选择
@@ -1311,15 +1334,21 @@ export const RulesView: React.FC<Props> = ({
                     onChange={(e) => setWlDirectProcs(e.target.value)}
                     placeholder="msedge.exe, Weixin.exe, QQ.exe"
                   />
+                  {wlPreservedPortRules.length > 0 && (
+                    <div style={{ marginTop: 6, fontSize: 'var(--text-compact)', color: 'var(--text-muted)' }}>
+                      已原样保留 {wlPreservedPortRules.length} 条带端口限制的直连规则（{wlPreservedPortRules.map((r) => `${r.name}:${(r.ports || []).join(',')}`).join('；')}），不会扩大为全部端口。
+                    </div>
+                  )}
                 </div>
 
                 <div className="form-field">
-                  <label className="form-label">联动系统 DNS 防泄露模式</label>
+                  <label className="form-label">联动 Windows 共享 DNS（svchost.exe）模式</label>
                   <div className="segmented" style={{ width: 'fit-content' }}>
                     {(
                       [
-                        ['split', '智能分流 (保国内直连速度)'],
-                        ['proxy_all', '全部代理 (100% 零本地 DNS)'],
+                        ['off', '关闭（不影响其他应用 DNS）'],
+                        ['split', '智能分流（豁免后缀走本地）'],
+                        ['proxy_all', '全部代理（共享 DNS 均走远端）'],
                       ] as const
                     ).map(([val, label]) => (
                       <button

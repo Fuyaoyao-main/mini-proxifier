@@ -1,17 +1,20 @@
 {
+  "schema_version": 2,
   "redirect_port": 38990,
   "bypass_private_ips": true,
   "sniff_sni": true,
   "sniff_timeout_ms": 250,
   "log_level": "info",
+  "persist_connection_logs": false,
   "close_to_tray": true,
   "disable_system_proxy": false,
   "restore_system_proxy_on_stop": true,
   "block_quic_for_proxy": true,
   "block_udp_for_proxy": true,
   "proxy_dns_for_proxy": true,
+  "unresolved_owner_policy": "direct",
   "dns_upstream": "https://cloudflare-dns.com/dns-query",
-  "system_dns_mode": "split",
+  "system_dns_mode": "off",
   "system_dns_proxy": "local_socks5",
   "proxies": {
     "local_socks5": {

@@ -2,9 +2,13 @@ package console
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -14,6 +18,8 @@ const (
 	stdInputHandle      = ^uintptr(10 - 1) // STD_INPUT_HANDLE = (DWORD)-10
 	enableQuickEditMode = 0x0040
 	enableExtendedFlags = 0x0080
+
+	defaultMaxLogBytes int64 = 5 * 1024 * 1024 // 5 MB rotation threshold
 )
 
 var (
@@ -49,7 +55,7 @@ func RegisterCloseHandler(onShutdown func()) {
 		// 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE, 5=CTRL_LOGOFF, 6=CTRL_SHUTDOWN
 		once.Do(func() {
 			onShutdown()
-			// Give shutdown goroutine enough time to close WinDivert handles and unload driver on CTRL_CLOSE.
+			// Give shutdown goroutine enough time to close WinDivert handles on CTRL_CLOSE.
 			if ctrlType == 2 {
 				time.Sleep(1200 * time.Millisecond)
 			}
@@ -59,59 +65,187 @@ func RegisterCloseHandler(onShutdown func()) {
 	_, _, _ = procSetConsoleCtrlHdlr.Call(cb, 1)
 }
 
-type asyncLogWriter struct {
-	ch chan string
+// SafeAsyncLogger provides a close-safe, non-blocking, size-rotating async logger
+// that never panics when late goroutines log during shutdown and defaults to not
+// persisting per-connection destination hostnames to disk unless explicitly enabled.
+type SafeAsyncLogger struct {
+	logPath    string
+	maxBytes   int64
+	sink       io.Writer
+	ch         chan string
+	done       chan struct{}
+
+	sendMu    sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+
+	fileMu      sync.Mutex
+	file        *os.File
+	writtenSize int64
+
+	persistDetails    atomic.Bool
+	diagnosticUntilMs atomic.Int64
 }
 
-func (w *asyncLogWriter) Write(p []byte) (int, error) {
-	msg := string(p)
-	select {
-	case w.ch <- msg:
-	default:
-		// Never block the packet/network loop even if stdout or disk stalls.
+func NewSafeAsyncLogger(logPath string, sink io.Writer, maxBytes int64) *SafeAsyncLogger {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxLogBytes
 	}
+	l := &SafeAsyncLogger{
+		logPath:  logPath,
+		maxBytes: maxBytes,
+		sink:     sink,
+		ch:       make(chan string, 2048),
+		done:     make(chan struct{}),
+	}
+	if logPath != "" {
+		l.openFileLocked()
+	}
+	go l.loop()
+	return l
+}
+
+func (l *SafeAsyncLogger) openFileLocked() {
+	if l.logPath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(l.logPath), 0o755)
+	f, err := os.OpenFile(l.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	l.file = f
+	if fi, err := f.Stat(); err == nil {
+		l.writtenSize = fi.Size()
+	}
+}
+
+func (l *SafeAsyncLogger) SetPersistConnectionDetails(persist bool, diagnosticUntilMs int64) {
+	l.persistDetails.Store(persist)
+	l.diagnosticUntilMs.Store(diagnosticUntilMs)
+}
+
+func (l *SafeAsyncLogger) shouldPersistToDisk(msg string) bool {
+	// Always persist lifecycle, rule summary, warning, and error lines.
+	isDetailLine := strings.Contains(msg, "[PROXY]") ||
+		strings.Contains(msg, "[DNS]") ||
+		strings.Contains(msg, "[DIRECT]") ||
+		strings.Contains(msg, "[BLOCK]")
+	if !isDetailLine {
+		return true
+	}
+	if l.persistDetails.Load() {
+		return true
+	}
+	until := l.diagnosticUntilMs.Load()
+	return until > 0 && time.Now().UnixMilli() < until
+}
+
+func (l *SafeAsyncLogger) Write(p []byte) (int, error) {
+	msg := string(p)
+	l.sendMu.RLock()
+	if !l.closed {
+		select {
+		case l.ch <- msg:
+		default:
+			// Never block packet processing loops if disk or stdout stalls.
+		}
+	}
+	l.sendMu.RUnlock()
 	return len(p), nil
 }
 
-// SetupAsyncLogger configures non-blocking logging to both console and a persistent log file.
+func (l *SafeAsyncLogger) loop() {
+	defer close(l.done)
+	for msg := range l.ch {
+		if l.sink != nil {
+			_, _ = io.WriteString(l.sink, msg)
+		}
+		if l.logPath != "" && l.shouldPersistToDisk(msg) {
+			l.writeDisk(msg)
+		}
+	}
+	l.fileMu.Lock()
+	if l.file != nil {
+		_ = l.file.Sync()
+		_ = l.file.Close()
+		l.file = nil
+	}
+	l.fileMu.Unlock()
+}
+
+func (l *SafeAsyncLogger) writeDisk(msg string) {
+	l.fileMu.Lock()
+	defer l.fileMu.Unlock()
+	if l.file == nil {
+		l.openFileLocked()
+		if l.file == nil {
+			return
+		}
+	}
+	if l.writtenSize+int64(len(msg)) > l.maxBytes {
+		_ = l.file.Sync()
+		_ = l.file.Close()
+		l.file = nil
+		backup := l.logPath + ".1"
+		_ = os.Remove(backup)
+		_ = os.Rename(l.logPath, backup)
+		l.writtenSize = 0
+		l.openFileLocked()
+		if l.file == nil {
+			return
+		}
+	}
+	n, err := io.WriteString(l.file, msg)
+	if err == nil {
+		l.writtenSize += int64(n)
+	}
+}
+
+// ClearDiskLog removes the active disk log and rotated backup safely while the logger is running.
+func (l *SafeAsyncLogger) ClearDiskLog() error {
+	if l.logPath == "" {
+		return nil
+	}
+	l.fileMu.Lock()
+	defer l.fileMu.Unlock()
+	if l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+	if err := os.Remove(l.logPath); err != nil && !os.IsNotExist(err) {
+		// Fallback to truncate if file cannot be unlinked.
+		if tErr := os.Truncate(l.logPath, 0); tErr != nil {
+			return err
+		}
+	}
+	_ = os.Remove(l.logPath + ".1")
+	l.writtenSize = 0
+	return nil
+}
+
+// Close flushes queued logs and marks the logger closed so subsequent writes become safe no-ops.
+func (l *SafeAsyncLogger) Close() {
+	l.closeOnce.Do(func() {
+		l.sendMu.Lock()
+		l.closed = true
+		close(l.ch)
+		l.sendMu.Unlock()
+
+		select {
+		case <-l.done:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	})
+}
+
+// SetupAsyncLogger configures non-blocking logging to both console stdout and a rotating log file.
 func SetupAsyncLogger(logPath string) (closeFn func()) {
-	var file *os.File
-	if logPath != "" {
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err == nil {
-			file = f
-			_, _ = fmt.Fprintf(file, "\n===== mini-proxifier session started %s =====\n", time.Now().Format(time.RFC3339))
-		}
-	}
-
-	ch := make(chan string, 2048)
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		for msg := range ch {
-			_, _ = os.Stdout.WriteString(msg)
-			if file != nil {
-				_, _ = file.WriteString(msg)
-			}
-		}
-		if file != nil {
-			_ = file.Sync()
-			_ = file.Close()
-		}
-	}()
-
-	log.SetOutput(&asyncLogWriter{ch: ch})
+	logger := NewSafeAsyncLogger(logPath, os.Stdout, defaultMaxLogBytes)
+	log.SetOutput(logger)
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			close(ch)
-			select {
-			case <-done:
-			case <-time.After(1 * time.Second):
-			}
-		})
+	if logPath != "" {
+		_, _ = logger.Write([]byte(fmt.Sprintf("===== mini-proxifier session started %s =====\n", time.Now().Format(time.RFC3339))))
 	}
+	return logger.Close
 }

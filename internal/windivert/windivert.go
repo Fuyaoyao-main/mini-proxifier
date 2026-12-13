@@ -66,6 +66,9 @@ const (
 
 const (
 	MTUMax = 40 + 0xFFFF
+
+	loadLibrarySearchDLLLoadDir = 0x00000100
+	loadLibrarySearchSystem32   = 0x00000800
 )
 
 // Address matches WINDIVERT_ADDRESS from WinDivert 2.2 windivert.h (exact size: 80 bytes).
@@ -179,48 +182,142 @@ func decodeWinDivertAddr(words [4]uint32, isV6 bool) netip.Addr {
 }
 
 var (
-	dllOnce sync.Once
-	dllErr  error
+	kernel32WD         = syscall.NewLazyDLL("kernel32.dll")
+	procLoadLibraryExW = kernel32WD.NewProc("LoadLibraryExW")
 
-	procOpen          *syscall.LazyProc
-	procRecv          *syscall.LazyProc
-	procSend          *syscall.LazyProc
-	procShutdown      *syscall.LazyProc
-	procClose         *syscall.LazyProc
-	procSetParam      *syscall.LazyProc
-	procCalcChecksums *syscall.LazyProc
+	dllMu     sync.Mutex
+	dllLoaded bool
+
+	procOpen          *syscall.Proc
+	procRecv          *syscall.Proc
+	procSend          *syscall.Proc
+	procShutdown      *syscall.Proc
+	procClose         *syscall.Proc
+	procSetParam      *syscall.Proc
+	procCalcChecksums *syscall.Proc
 )
 
-// Init loads WinDivert.dll from the executable directory (or working directory / PATH).
-func Init(dllPath string) error {
-	dllOnce.Do(func() {
-		resolved := dllPath
-		if resolved == "" {
-			if exe, err := os.Executable(); err == nil {
-				cand := filepath.Join(filepath.Dir(exe), "WinDivert.dll")
-				if _, err := os.Stat(cand); err == nil {
-					resolved = cand
-				}
-			}
-			if resolved == "" {
-				resolved = "WinDivert.dll"
-			}
+// CheckDriverFiles verifies that WinDivert.dll and WinDivert64.sys both exist as regular files
+// inside baseDir (or the executable directory when baseDir is empty).
+// Both UI readiness checks and Init() use this exact validation so status and load behavior never diverge.
+func CheckDriverFiles(baseDir string) (dllPath, sysPath string, err error) {
+	dir := baseDir
+	if dir == "" {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			return "", "", fmt.Errorf("locate executable directory: %w", exeErr)
 		}
+		dir = filepath.Dir(exe)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve driver directory %q: %w", dir, err)
+	}
 
-		dll := syscall.NewLazyDLL(resolved)
-		if err := dll.Load(); err != nil {
-			dllErr = fmt.Errorf("load WinDivert.dll (%q): %w (ensure WinDivert.dll and WinDivert64.sys are placed beside mini-proxifier.exe)", resolved, err)
-			return
+	dllPath = filepath.Join(absDir, "WinDivert.dll")
+	sysPath = filepath.Join(absDir, "WinDivert64.sys")
+
+	dllInfo, err := os.Stat(dllPath)
+	if err != nil || dllInfo.IsDir() {
+		return "", "", fmt.Errorf("WinDivert.dll not found in %q (download official WinDivert 2.2.2 x64 binaries)", absDir)
+	}
+	sysInfo, err := os.Stat(sysPath)
+	if err != nil || sysInfo.IsDir() {
+		return "", "", fmt.Errorf("WinDivert64.sys not found in %q (download official WinDivert 2.2.2 x64 binaries)", absDir)
+	}
+	return dllPath, sysPath, nil
+}
+
+// Init loads WinDivert.dll strictly from an explicit absolute path or the executable directory
+// using LoadLibraryExW safe search flags (never falling back to CWD or PATH search).
+func Init(dllPath string) error {
+	dllMu.Lock()
+	defer dllMu.Unlock()
+	if dllLoaded {
+		return nil
+	}
+
+	var resolved string
+	if dllPath == "" {
+		p, _, err := CheckDriverFiles("")
+		if err != nil {
+			return err
 		}
-		procOpen = dll.NewProc("WinDivertOpen")
-		procRecv = dll.NewProc("WinDivertRecv")
-		procSend = dll.NewProc("WinDivertSend")
-		procShutdown = dll.NewProc("WinDivertShutdown")
-		procClose = dll.NewProc("WinDivertClose")
-		procSetParam = dll.NewProc("WinDivertSetParam")
-		procCalcChecksums = dll.NewProc("WinDivertHelperCalcChecksums")
-	})
-	return dllErr
+		resolved = p
+	} else {
+		if !filepath.IsAbs(dllPath) {
+			return fmt.Errorf("refusing non-absolute WinDivert.dll path %q", dllPath)
+		}
+		p, _, err := CheckDriverFiles(filepath.Dir(dllPath))
+		if err != nil {
+			return err
+		}
+		resolved = p
+	}
+
+	pathPtr, err := syscall.UTF16PtrFromString(resolved)
+	if err != nil {
+		return fmt.Errorf("invalid WinDivert.dll path %q: %w", resolved, err)
+	}
+	hMod, _, loadErr := procLoadLibraryExW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		0,
+		loadLibrarySearchDLLLoadDir|loadLibrarySearchSystem32,
+	)
+	if hMod == 0 {
+		return fmt.Errorf("LoadLibraryExW(%q) failed: %w", resolved, loadErr)
+	}
+
+	dll := &syscall.DLL{Name: resolved, Handle: syscall.Handle(hMod)}
+	find := func(name string) (*syscall.Proc, error) {
+		p, err := dll.FindProc(name)
+		if err != nil {
+			return nil, fmt.Errorf("WinDivert.dll missing export %s: %w", name, err)
+		}
+		return p, nil
+	}
+
+	var pOpen, pRecv, pSend, pShutdown, pClose, pSetParam, pCalc *syscall.Proc
+	if pOpen, err = find("WinDivertOpen"); err != nil {
+		return err
+	}
+	if pRecv, err = find("WinDivertRecv"); err != nil {
+		return err
+	}
+	if pSend, err = find("WinDivertSend"); err != nil {
+		return err
+	}
+	if pShutdown, err = find("WinDivertShutdown"); err != nil {
+		return err
+	}
+	if pClose, err = find("WinDivertClose"); err != nil {
+		return err
+	}
+	if pSetParam, err = find("WinDivertSetParam"); err != nil {
+		return err
+	}
+	if pCalc, err = find("WinDivertHelperCalcChecksums"); err != nil {
+		return err
+	}
+
+	procOpen = pOpen
+	procRecv = pRecv
+	procSend = pSend
+	procShutdown = pShutdown
+	procClose = pClose
+	procSetParam = pSetParam
+	procCalcChecksums = pCalc
+	dllLoaded = true
+	return nil
+}
+
+// PacketHandle abstracts a WinDivert handle so engine loops can be unit-tested with fake drivers.
+type PacketHandle interface {
+	SetParam(param Param, value uint64) error
+	Recv(buf []byte, addr *Address) (int, error)
+	Send(pkt []byte, addr *Address) (int, error)
+	Shutdown(how ShutdownHow) error
+	Close() error
 }
 
 type Handle struct {
@@ -257,17 +354,25 @@ func (h *Handle) SetParam(param Param, value uint64) error {
 
 func (h *Handle) Recv(buf []byte, addr *Address) (int, error) {
 	var recvLen uint32
-	var bufPtr uintptr
+	var r1 uintptr
+	var lastErr error
 	if len(buf) > 0 {
-		bufPtr = uintptr(unsafe.Pointer(&buf[0]))
+		r1, _, lastErr = procRecv.Call(
+			uintptr(h.h),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(uint32(len(buf))),
+			uintptr(unsafe.Pointer(&recvLen)),
+			uintptr(unsafe.Pointer(addr)),
+		)
+	} else {
+		r1, _, lastErr = procRecv.Call(
+			uintptr(h.h),
+			0,
+			0,
+			uintptr(unsafe.Pointer(&recvLen)),
+			uintptr(unsafe.Pointer(addr)),
+		)
 	}
-	r1, _, lastErr := procRecv.Call(
-		uintptr(h.h),
-		bufPtr,
-		uintptr(uint32(len(buf))),
-		uintptr(unsafe.Pointer(&recvLen)),
-		uintptr(unsafe.Pointer(addr)),
-	)
 	if r1 == 0 {
 		return 0, lastErr
 	}
@@ -275,6 +380,9 @@ func (h *Handle) Recv(buf []byte, addr *Address) (int, error) {
 }
 
 func (h *Handle) Send(pkt []byte, addr *Address) (int, error) {
+	if len(pkt) == 0 {
+		return 0, fmt.Errorf("WinDivertSend: empty packet buffer")
+	}
 	var sendLen uint32
 	r1, _, lastErr := procSend.Call(
 		uintptr(h.h),
@@ -311,6 +419,9 @@ func (h *Handle) Close() error {
 
 // CalcChecksums calls WinDivertHelperCalcChecksums to update IPv4/TCP/UDP checksums in place.
 func CalcChecksums(pkt []byte, addr *Address, flags uint64) bool {
+	if len(pkt) == 0 || procCalcChecksums == nil {
+		return false
+	}
 	r1, _, _ := procCalcChecksums.Call(
 		uintptr(unsafe.Pointer(&pkt[0])),
 		uintptr(uint32(len(pkt))),

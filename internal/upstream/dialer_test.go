@@ -130,3 +130,62 @@ func TestDialHTTPConnectWithTrailingBytes(t *testing.T) {
 		t.Fatalf("trailing bytes lost: got %q, want BANNER-OK", string(data))
 	}
 }
+
+func TestDialRejectsCRLFInHost(t *testing.T) {
+	_, err := Dial(config.ProxyConfig{Type: "http", Address: "127.0.0.1:1"}, "evil.test\r\nX-Injected: 1", 443, time.Second)
+	if err == nil {
+		t.Fatal("expected error for CRLF in target host")
+	}
+}
+
+func TestProxyProbeRejectsErrorHTTPStatus(t *testing.T) {
+	// Mock HTTP CONNECT proxy returning 200 Connection Established, then target returning 502 Bad Gateway.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if !strings.HasPrefix(line, "CONNECT ") {
+					return
+				}
+				for {
+					l, err := br.ReadString('\n')
+					if err != nil || strings.TrimSpace(l) == "" {
+						break
+					}
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+				// Read target HEAD request and respond 502.
+				for {
+					l, err := br.ReadString('\n')
+					if err != nil || strings.TrimSpace(l) == "" {
+						break
+					}
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
+			}(conn)
+		}
+	}()
+
+	res := TestProxy(config.ProxyConfig{Type: "http", Address: ln.Addr().String()}, "example.test", 80, 2*time.Second)
+	if res.OK || res.HTTPOK {
+		t.Fatalf("expected 502 response to fail probe, got %+v", res)
+	}
+	if !res.TCPOK || !res.TunnelOK || res.StatusCode != 502 {
+		t.Fatalf("expected stage breakdown tcp=true tunnel=true status=502, got %+v", res)
+	}
+}

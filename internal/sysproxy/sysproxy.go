@@ -3,6 +3,7 @@ package sysproxy
 import (
 	"fmt"
 	"log"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -11,7 +12,7 @@ import (
 )
 
 const (
-	hkeyCurrentUser = uintptr(0x80000001)
+	hkeyCurrentUser     = uintptr(0x80000001)
 	internetSettingsKey = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 
 	keyQueryValue = 0x0001
@@ -26,7 +27,7 @@ const (
 	internetOptionRefresh         = 37
 	internetOptionSettingsChanged = 39
 
-	waitObject0 = 0x00000000
+	waitObject0  = 0x00000000
 	waitInfinite = 0xFFFFFFFF
 )
 
@@ -41,21 +42,31 @@ var (
 	wininet                = syscall.NewLazyDLL("wininet.dll")
 	procInternetSetOptionW = wininet.NewProc("InternetSetOptionW")
 
-	kernel32                    = syscall.NewLazyDLL("kernel32.dll")
-	procCreateEventW            = kernel32.NewProc("CreateEventW")
-	procSetEvent                = kernel32.NewProc("SetEvent")
-	procWaitForMultipleObjects  = kernel32.NewProc("WaitForMultipleObjects")
-	procCloseHandle             = kernel32.NewProc("CloseHandle")
+	kernel32                   = syscall.NewLazyDLL("kernel32.dll")
+	procCreateEventW           = kernel32.NewProc("CreateEventW")
+	procSetEvent               = kernel32.NewProc("SetEvent")
+	procWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
+	procCloseHandle            = kernel32.NewProc("CloseHandle")
 )
 
-// State describes the current Windows WinINet (HKCU) system proxy settings.
+// State describes the current Windows WinINet (HKCU) manual system proxy settings.
 type State struct {
 	Enabled       bool   `json:"enabled"`
 	Server        string `json:"server,omitempty"`
 	AutoConfigURL string `json:"auto_config_url,omitempty"`
 }
 
-// Query reads the current Windows HKCU system proxy settings without modifying them.
+// StopResult describes the outcome of stopping the guard and restoring ProxyEnable.
+type StopResult struct {
+	WatcherStopped   bool   `json:"watcher_stopped"`
+	RestoreAttempted bool   `json:"restore_attempted"`
+	Restored         bool   `json:"restored"`
+	Conflict         bool   `json:"conflict"`
+	ConflictDetail   string `json:"conflict_detail,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
+// Query reads the current Windows HKCU manual system proxy settings without modifying them.
 func Query() (State, error) {
 	hKey, err := openInternetSettings(keyQueryValue)
 	if err != nil {
@@ -189,73 +200,28 @@ func queryString(hKey uintptr, name string) (string, error) {
 	return syscall.UTF16ToString(buf), nil
 }
 
-// Guard keeps Windows system proxy disabled while active using zero-polling
-// Win32 RegNotifyChangeKeyValue notifications, and optionally restores the
-// prior state when stopped.
-type Guard struct {
-	mu              sync.Mutex
-	active          bool
-	wasEnabled      bool
-	restoreOnStop   bool
-	stopEvent       uintptr
-	doneCh          chan struct{}
-	onChange        func()
-	suppressedCount atomic.Int64
+// registryOps abstracts HKCU Internet Settings access and async notification for fault-injection tests.
+type registryOps interface {
+	Query() (State, error)
+	SetEnabled(enabled bool) error
+	OpenNotify() (notifySession, error)
 }
 
-func NewGuard(onChange func()) *Guard {
-	return &Guard{onChange: onChange}
+type notifySession interface {
+	Arm() error
+	Wait() (triggered bool, stopped bool, err error)
+	SignalStop()
+	Close()
 }
 
-func (g *Guard) IsActive() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.active
-}
+type winRegistryOps struct{}
 
-func (g *Guard) SuppressedCount() int64 {
-	return g.suppressedCount.Load()
-}
-
-// SetRestoreOnStop updates whether Stop should restore a previously enabled system proxy.
-func (g *Guard) SetRestoreOnStop(restore bool) {
-	g.mu.Lock()
-	g.restoreOnStop = restore
-	g.mu.Unlock()
-}
-
-// Start snapshots the current system proxy state, disables it if enabled,
-// and spawns the event-driven registry watcher.
-func (g *Guard) Start(restoreOnStop bool) error {
-	g.mu.Lock()
-	if g.active {
-		g.restoreOnStop = restoreOnStop
-		g.mu.Unlock()
-		return nil
-	}
-
-	st, err := Query()
-	if err != nil {
-		g.mu.Unlock()
-		return err
-	}
-	g.wasEnabled = st.Enabled
-	g.restoreOnStop = restoreOnStop
-
-	if st.Enabled {
-		if err := SetEnabled(false); err != nil {
-			g.mu.Unlock()
-			return err
-		}
-		log.Printf("[READY] System proxy takeover active: disabled Windows system proxy (was %s)", st.Server)
-	} else {
-		log.Printf("[READY] System proxy takeover active: watching HKCU Internet Settings (currently direct)")
-	}
-
+func (winRegistryOps) Query() (State, error)      { return Query() }
+func (winRegistryOps) SetEnabled(en bool) error   { return SetEnabled(en) }
+func (winRegistryOps) OpenNotify() (notifySession, error) {
 	hKey, err := openInternetSettings(keyQueryValue | keyNotify)
 	if err != nil {
-		g.mu.Unlock()
-		return err
+		return nil, err
 	}
 	stopEvt, _, _ := procCreateEventW.Call(0, 1, 0, 0)
 	notifyEvt, _, _ := procCreateEventW.Call(0, 0, 0, 0)
@@ -267,70 +233,275 @@ func (g *Guard) Start(restoreOnStop bool) error {
 			_, _, _ = procCloseHandle.Call(notifyEvt)
 		}
 		_, _, _ = procRegCloseKey.Call(hKey)
+		return nil, fmt.Errorf("CreateEventW failed")
+	}
+	return &winNotifySession{
+		hKey:      hKey,
+		notifyEvt: notifyEvt,
+		stopEvt:   stopEvt,
+	}, nil
+}
+
+type winNotifySession struct {
+	hKey      uintptr
+	notifyEvt uintptr
+	stopEvt   uintptr
+	closeOnce sync.Once
+}
+
+func (s *winNotifySession) Arm() error {
+	r1, _, _ := procRegNotifyChangeKeyVal.Call(
+		s.hKey,
+		0, // bWatchSubtree = FALSE
+		regNotifyChangeLastSet,
+		s.notifyEvt,
+		1, // fAsynchronous = TRUE (bound to calling OS thread)
+	)
+	if r1 != 0 {
+		return fmt.Errorf("RegNotifyChangeKeyValue failed: error %d", r1)
+	}
+	return nil
+}
+
+func (s *winNotifySession) Wait() (bool, bool, error) {
+	handles := [2]uintptr{s.notifyEvt, s.stopEvt}
+	waitRes, _, callErr := procWaitForMultipleObjects.Call(
+		2,
+		uintptr(unsafe.Pointer(&handles[0])),
+		0, // bWaitAll = FALSE
+		waitInfinite,
+	)
+	switch waitRes {
+	case waitObject0:
+		return true, false, nil
+	case waitObject0 + 1:
+		return false, true, nil
+	default:
+		return false, false, fmt.Errorf("WaitForMultipleObjects failed (res=0x%x): %w", waitRes, callErr)
+	}
+}
+
+func (s *winNotifySession) SignalStop() {
+	if s.stopEvt != 0 {
+		_, _, _ = procSetEvent.Call(s.stopEvt)
+	}
+}
+
+func (s *winNotifySession) Close() {
+	s.closeOnce.Do(func() {
+		if s.hKey != 0 {
+			_, _, _ = procRegCloseKey.Call(s.hKey)
+			s.hKey = 0
+		}
+		if s.notifyEvt != 0 {
+			_, _, _ = procCloseHandle.Call(s.notifyEvt)
+			s.notifyEvt = 0
+		}
+		if s.stopEvt != 0 {
+			_, _, _ = procCloseHandle.Call(s.stopEvt)
+			s.stopEvt = 0
+		}
+	})
+}
+
+// Guard keeps Windows HKCU manual proxy switch (ProxyEnable) disabled while active
+// using zero-polling RegNotifyChangeKeyValue notifications.
+// Restore responsibility is tracked independently from watcher liveness so watcher
+// failures never silently drop restoration of the user's original ProxyEnable setting.
+type Guard struct {
+	ops             registryOps
+	debounce        time.Duration
+	stopTimeout     time.Duration
+	mu              sync.Mutex
+	watcherAlive    bool
+	modifiedByUs    bool
+	origServer      string
+	restoreOnStop   bool
+	lastError       string
+	lastConflict    string
+	session         notifySession
+	doneCh          chan struct{}
+	onChange        func()
+	suppressedCount atomic.Int64
+}
+
+func NewGuard(onChange func()) *Guard {
+	return newGuardWithOps(winRegistryOps{}, onChange, 80*time.Millisecond, 2*time.Second)
+}
+
+func newGuardWithOps(ops registryOps, onChange func(), debounce, stopTimeout time.Duration) *Guard {
+	return &Guard{
+		ops:         ops,
+		debounce:    debounce,
+		stopTimeout: stopTimeout,
+		onChange:    onChange,
+	}
+}
+
+func (g *Guard) IsActive() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.watcherAlive
+}
+
+func (g *Guard) LastError() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lastError
+}
+
+func (g *Guard) LastConflict() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lastConflict
+}
+
+func (g *Guard) HasPendingRestore() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.modifiedByUs
+}
+
+func (g *Guard) SuppressedCount() int64 {
+	return g.suppressedCount.Load()
+}
+
+// SetRestoreOnStop updates whether Stop should restore a previously enabled manual proxy switch.
+func (g *Guard) SetRestoreOnStop(restore bool) {
+	g.mu.Lock()
+	g.restoreOnStop = restore
+	g.mu.Unlock()
+}
+
+// Start prepares and arms the registry notification watcher BEFORE modifying ProxyEnable.
+// If any preparation step fails, Windows settings remain untouched and an error is returned.
+func (g *Guard) Start(restoreOnStop bool) error {
+	g.mu.Lock()
+	if g.watcherAlive {
+		g.restoreOnStop = restoreOnStop
 		g.mu.Unlock()
-		return fmt.Errorf("CreateEventW failed")
+		return nil
+	}
+	g.restoreOnStop = restoreOnStop
+	g.lastError = ""
+	g.lastConflict = ""
+	g.mu.Unlock()
+
+	st, err := g.ops.Query()
+	if err != nil {
+		g.setError(err.Error())
+		return err
 	}
 
+	sess, err := g.ops.OpenNotify()
+	if err != nil {
+		g.setError(err.Error())
+		return err
+	}
+
+	armCh := make(chan error, 1)
 	doneCh := make(chan struct{})
-	g.active = true
-	g.stopEvent = stopEvt
+	go g.watchLoop(sess, armCh, doneCh)
+
+	// Wait until RegNotifyChangeKeyValue succeeds on the locked watcher thread BEFORE mutating registry.
+	if armErr := <-armCh; armErr != nil {
+		<-doneCh
+		g.setError(armErr.Error())
+		return armErr
+	}
+
+	// Watcher is armed and live; now disable ProxyEnable if currently enabled.
+	modifiedNow := false
+	if st.Enabled {
+		if err := g.ops.SetEnabled(false); err != nil {
+			sess.SignalStop()
+			select {
+			case <-doneCh:
+			case <-time.After(g.stopTimeout):
+			}
+			g.setError(err.Error())
+			return err
+		}
+		modifiedNow = true
+		log.Printf("[READY] System proxy guard active: disabled Windows manual ProxyEnable (was %s)", st.Server)
+	} else {
+		log.Printf("[READY] System proxy guard active: watching HKCU Internet Settings (ProxyEnable currently off)")
+	}
+
+	g.mu.Lock()
+	g.watcherAlive = true
+	g.session = sess
 	g.doneCh = doneCh
+	g.restoreOnStop = restoreOnStop
+	if modifiedNow {
+		g.modifiedByUs = true
+		g.origServer = st.Server
+	}
 	g.mu.Unlock()
 
 	if g.onChange != nil {
 		g.onChange()
 	}
-
-	go g.watchLoop(hKey, notifyEvt, stopEvt, doneCh)
 	return nil
 }
 
-func (g *Guard) watchLoop(hKey, notifyEvt, stopEvt uintptr, doneCh chan struct{}) {
+func (g *Guard) setError(msg string) {
+	g.mu.Lock()
+	g.lastError = msg
+	g.mu.Unlock()
+	if g.onChange != nil {
+		g.onChange()
+	}
+}
+
+func (g *Guard) watchLoop(sess notifySession, initialArmCh chan<- error, doneCh chan struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	defer func() {
-		_, _, _ = procRegCloseKey.Call(hKey)
-		_, _, _ = procCloseHandle.Call(notifyEvt)
-		_, _, _ = procCloseHandle.Call(stopEvt)
+		sess.Close()
 		close(doneCh)
 	}()
 
-	handles := [2]uintptr{notifyEvt, stopEvt}
+	if err := sess.Arm(); err != nil {
+		initialArmCh <- err
+		return
+	}
+	initialArmCh <- nil
+
 	for {
-		r1, _, _ := procRegNotifyChangeKeyVal.Call(
-			hKey,
-			0, // bWatchSubtree = FALSE
-			regNotifyChangeLastSet,
-			notifyEvt,
-			1, // fAsynchronous = TRUE
-		)
-		if r1 != 0 {
-			log.Printf("[WARN]  System proxy registry watcher stopped (code=%d)", r1)
+		triggered, stopped, err := sess.Wait()
+		if stopped {
+			return
+		}
+		if err != nil || !triggered {
+			msg := "registry watcher terminated unexpectedly"
+			if err != nil {
+				msg = err.Error()
+			}
+			log.Printf("[WARN]  System proxy registry watcher stopped: %s", msg)
+			g.markWatcherDead(sess, msg)
 			return
 		}
 
-		waitRes, _, _ := procWaitForMultipleObjects.Call(
-			2,
-			uintptr(unsafe.Pointer(&handles[0])),
-			0, // bWaitAll = FALSE
-			waitInfinite,
-		)
-		if waitRes == waitObject0+1 {
-			// stopEvt signaled.
-			return
+		if g.debounce > 0 {
+			time.Sleep(g.debounce)
 		}
-		if waitRes != waitObject0 {
+
+		// Re-arm BEFORE checking/suppressing so changes during suppression are not missed.
+		if err := sess.Arm(); err != nil {
+			log.Printf("[WARN]  System proxy registry watcher re-arm failed: %v", err)
+			g.markWatcherDead(sess, err.Error())
 			return
 		}
 
-		// Brief debounce so external proxy clients finish writing both ProxyServer & ProxyEnable.
-		time.Sleep(80 * time.Millisecond)
-
-		st, err := Query()
-		if err == nil && st.Enabled {
-			if err := SetEnabled(false); err != nil {
+		st, qErr := g.ops.Query()
+		if qErr == nil && st.Enabled {
+			if err := g.ops.SetEnabled(false); err != nil {
 				log.Printf("[WARN]  Failed to suppress external system proxy enable: %v", err)
+				g.setError(err.Error())
 			} else {
 				n := g.suppressedCount.Add(1)
-				log.Printf("[WARN]  Suppressed external re-enable of Windows system proxy (%s) [count=%d]", st.Server, n)
+				log.Printf("[WARN]  Suppressed external re-enable of Windows manual proxy (%s) [count=%d]", st.Server, n)
 				if g.onChange != nil {
 					g.onChange()
 				}
@@ -339,39 +510,110 @@ func (g *Guard) watchLoop(hKey, notifyEvt, stopEvt uintptr, doneCh chan struct{}
 	}
 }
 
-// Stop cancels the registry watcher and restores the prior Windows system proxy state if configured.
-func (g *Guard) Stop() {
+func (g *Guard) markWatcherDead(sess notifySession, errMsg string) {
 	g.mu.Lock()
-	if !g.active {
-		g.mu.Unlock()
-		return
+	if g.session == sess {
+		g.watcherAlive = false
+		g.session = nil
+		g.doneCh = nil
+		g.lastError = errMsg
 	}
-	stopEvt := g.stopEvent
+	g.mu.Unlock()
+	if g.onChange != nil {
+		g.onChange()
+	}
+}
+
+// Stop stops the registry watcher (if alive) and independently handles restoration
+// of ProxyEnable if this guard previously disabled it.
+func (g *Guard) Stop() StopResult {
+	g.mu.Lock()
+	sess := g.session
 	doneCh := g.doneCh
-	shouldRestore := g.restoreOnStop && g.wasEnabled
-	g.active = false
-	g.stopEvent = 0
+	hadWatcher := g.watcherAlive || sess != nil
+	shouldRestore := g.restoreOnStop && g.modifiedByUs
+	origServer := g.origServer
+	g.watcherAlive = false
+	g.session = nil
 	g.doneCh = nil
 	g.mu.Unlock()
 
-	if stopEvt != 0 {
-		_, _, _ = procSetEvent.Call(stopEvt)
-	}
-	if doneCh != nil {
-		select {
-		case <-doneCh:
-		case <-time.After(1500 * time.Millisecond):
+	res := StopResult{WatcherStopped: true}
+
+	if hadWatcher {
+		if sess != nil {
+			sess.SignalStop()
+		}
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+				res.WatcherStopped = true
+			case <-time.After(g.stopTimeout):
+				res.WatcherStopped = false
+				res.Error = "timed out waiting for system proxy registry watcher to stop"
+				log.Printf("[WARN]  %s", res.Error)
+			}
 		}
 	}
 
 	if shouldRestore {
-		if err := SetEnabled(true); err != nil {
-			log.Printf("[WARN]  Failed to restore previous Windows system proxy: %v", err)
+		res.RestoreAttempted = true
+		cur, qErr := g.ops.Query()
+		if qErr != nil {
+			errMsg := fmt.Sprintf("failed to verify current Windows proxy state before restore: %v", qErr)
+			res.Error = joinErr(res.Error, errMsg)
+			g.setError(res.Error)
+		} else if cur.Enabled {
+			// Already enabled externally; do not overwrite.
+			res.Restored = true
+			if origServer != "" && cur.Server != "" && cur.Server != origServer {
+				res.Conflict = true
+				res.ConflictDetail = fmt.Sprintf("Windows ProxyServer changed externally from %q to %q", origServer, cur.Server)
+				g.mu.Lock()
+				g.lastConflict = res.ConflictDetail
+				g.mu.Unlock()
+			}
+			g.mu.Lock()
+			g.modifiedByUs = false
+			g.mu.Unlock()
+		} else if origServer != "" && cur.Server != "" && cur.Server != origServer {
+			// Concurrent external client changed ProxyServer while we were running; do not blindly enable it.
+			res.Conflict = true
+			res.Restored = false
+			res.ConflictDetail = fmt.Sprintf("Skipped auto-restore of ProxyEnable because ProxyServer changed externally from %q to %q", origServer, cur.Server)
+			log.Printf("[WARN]  %s", res.ConflictDetail)
+			g.mu.Lock()
+			g.lastConflict = res.ConflictDetail
+			g.modifiedByUs = false
+			g.mu.Unlock()
 		} else {
-			log.Printf("[STOP]  Restored previous Windows system proxy state (enabled)")
+			if err := g.ops.SetEnabled(true); err != nil {
+				errMsg := fmt.Sprintf("failed to restore Windows ProxyEnable: %v", err)
+				res.Error = joinErr(res.Error, errMsg)
+				log.Printf("[WARN]  %s", errMsg)
+				g.setError(res.Error)
+			} else {
+				res.Restored = true
+				g.mu.Lock()
+				g.modifiedByUs = false
+				g.mu.Unlock()
+				log.Printf("[STOP]  Restored previous Windows manual ProxyEnable state (enabled)")
+			}
 		}
 	}
+
 	if g.onChange != nil {
 		g.onChange()
 	}
+	return res
+}
+
+func joinErr(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return a + "; " + b
 }

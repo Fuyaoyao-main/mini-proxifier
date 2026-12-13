@@ -16,6 +16,22 @@ import (
 	"mini-proxifier/internal/config"
 )
 
+func validateTargetHost(host string) error {
+	if host == "" {
+		return fmt.Errorf("empty target host")
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("invalid character in target host")
+		}
+	}
+	if strings.ContainsAny(host, "/\\@?#") {
+		return fmt.Errorf("invalid delimiter in target host")
+	}
+	return nil
+}
+
 // Dial connects to targetHost:targetPort through the specified SOCKS5 or HTTP CONNECT proxy.
 // When targetHost is a domain name, it is sent as a hostname so the proxy performs remote DNS resolution.
 func Dial(proxyCfg config.ProxyConfig, targetHost string, targetPort uint16, timeout time.Duration) (net.Conn, error) {
@@ -24,6 +40,12 @@ func Dial(proxyCfg config.ProxyConfig, targetHost string, targetPort uint16, tim
 
 // DialContext connects through the proxy while honoring ctx cancellation for instant engine shutdown.
 func DialContext(ctx context.Context, proxyCfg config.ProxyConfig, targetHost string, targetPort uint16, timeout time.Duration) (net.Conn, error) {
+	if err := validateTargetHost(targetHost); err != nil {
+		return nil, err
+	}
+	if targetPort == 0 {
+		return nil, fmt.Errorf("invalid target port 0")
+	}
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
@@ -190,6 +212,9 @@ func (b *bufferedConn) CloseWrite() error {
 }
 
 func handshakeHTTPConnect(conn net.Conn, cfg config.ProxyConfig, host string, port uint16) (net.Conn, error) {
+	if err := validateTargetHost(host); err != nil {
+		return nil, err
+	}
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	var sb strings.Builder
 	sb.WriteString("CONNECT ")

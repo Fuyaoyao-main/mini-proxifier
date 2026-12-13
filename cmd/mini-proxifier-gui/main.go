@@ -4,7 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -17,11 +16,14 @@ import (
 	webview2 "github.com/jchv/go-webview2"
 
 	"mini-proxifier/internal/app"
+	"mini-proxifier/internal/config"
+	"mini-proxifier/internal/console"
 	"mini-proxifier/internal/proc"
 	"mini-proxifier/internal/server"
 	"mini-proxifier/internal/telemetry"
 	"mini-proxifier/internal/tray"
 	"mini-proxifier/internal/ui"
+	"mini-proxifier/internal/version"
 )
 
 func init() {
@@ -31,40 +33,89 @@ func init() {
 	tray.EnableHighDPI()
 }
 
-func main() {
+func resolveDefaultPaths() (cfgPath, logPath string) {
 	exeDir := "."
 	if exe, err := os.Executable(); err == nil {
 		exeDir = filepath.Dir(exe)
-		// Best-effort cleanup of previous binary renamed during hot upgrade.
 		_ = os.Remove(filepath.Join(exeDir, "MiniProxifier.old.exe"))
 	}
-	defaultCfg := filepath.Join(exeDir, "config.json")
-	if !fileExists(defaultCfg) {
-		defaultCfg = "config.json"
+
+	userDataDir := exeDir
+	if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+		userDataDir = filepath.Join(localApp, "MiniProxifier")
 	}
-	defaultLog := filepath.Join(exeDir, "mini-proxifier.log")
+
+	// Preserve existing portable config.json beside the executable if present;
+	// otherwise keep writable config & logs separated in %LOCALAPPDATA%\MiniProxifier.
+	portableCfg := filepath.Join(exeDir, "config.json")
+	if fileExists(portableCfg) {
+		cfgPath = portableCfg
+	} else if absCwdCfg, err := filepath.Abs("config.json"); err == nil && fileExists(absCwdCfg) {
+		cfgPath = absCwdCfg
+	} else {
+		cfgPath = filepath.Join(userDataDir, "config.json")
+	}
+
+	logPath = filepath.Join(userDataDir, "logs", "mini-proxifier.log")
+	if abs, err := filepath.Abs(cfgPath); err == nil {
+		cfgPath = abs
+	}
+	if abs, err := filepath.Abs(logPath); err == nil {
+		logPath = abs
+	}
+	return cfgPath, logPath
+}
+
+func main() {
+	defaultCfg, defaultLog := resolveDefaultPaths()
 
 	cfgPath := flag.String("config", defaultCfg, "path to JSON configuration file")
-	logPath := flag.String("log", defaultLog, "path to persistent log file")
-	listenAddr := flag.String("listen", "127.0.0.1:0", "local HTTP server bind address")
+	logPath := flag.String("log", defaultLog, "path to persistent rotating log file (empty to disable)")
+	listenAddr := flag.String("listen", "127.0.0.1:0", "local loopback HTTP server bind address")
 	autostart := flag.Bool("autostart", true, "automatically start interception engine if running as Administrator")
 	headless := flag.Bool("headless", false, "run HTTP API + UI server without opening WebView2 window (for testing)")
 	debugMode := flag.Bool("debug", false, "enable WebView2 DevTools")
+	handoffEvent := flag.String("handoff-event", "", "internal named Win32 event to signal once elevated instance is ready")
+	devAuthToken := flag.String("dev-auth-token", "", "optional bootstrap token for headless/dev API clients only")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("MiniProxifier GUI %s\n", version.Version)
+		return
+	}
+
+	absCfgPath, err := filepath.Abs(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[ERROR] Invalid config path %q: %v\n", *cfgPath, err)
+		os.Exit(1)
+	}
+	absLogPath := *logPath
+	if absLogPath != "" {
+		if p, err := filepath.Abs(absLogPath); err == nil {
+			absLogPath = p
+		}
+	}
 
 	store := telemetry.NewStore()
 	defer store.Close()
 
-	closeFileLog := setupFileAndStoreLogger(*logPath, store)
-	defer closeFileLog()
+	logger := console.NewSafeAsyncLogger(absLogPath, store, 5*1024*1024)
+	defer logger.Close()
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	log.SetOutput(logger)
 
-	log.Printf("[INIT]  Mini-Proxifier GUI %s | pid=%d | admin=%v", app.AppVersion, os.Getpid(), proc.IsAdmin())
+	log.Printf("[INIT]  Mini-Proxifier GUI %s | pid=%d | admin=%v | config=%s", version.Version, os.Getpid(), proc.IsAdmin(), absCfgPath)
 
-	mgr, err := app.NewManager(*cfgPath, *logPath, store)
+	mgr, err := app.NewManager(absCfgPath, absLogPath, store)
 	if err != nil {
 		log.Printf("[ERROR] Load config failed: %v", err)
 		os.Exit(1)
 	}
+	mgr.SetClearDiskLogFunc(logger.ClearDiskLog)
+	mgr.SetOnConfigChange(func(c *config.Config) {
+		logger.SetPersistConnectionDetails(c.PersistConnectionLogs, c.DiagnosticUntilMs)
+	})
 
 	uiFS, err := ui.FS()
 	if err != nil {
@@ -82,7 +133,9 @@ func main() {
 	doQuit := func() {
 		quitOnce.Do(func() {
 			log.Printf("[STOP]  Mini-Proxifier GUI shutting down...")
-			mgr.StopEngine()
+			if err := mgr.StopEngine(); err != nil {
+				log.Printf("[WARN]  Engine stop during shutdown reported error: %v", err)
+			}
 			if srv != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = srv.Shutdown(ctx)
@@ -106,12 +159,23 @@ func main() {
 			doQuit()
 		}
 	})
+	if *devAuthToken != "" {
+		srv.SetDevBootstrapToken(*devAuthToken)
+	}
+
 	url, err := srv.Start(*listenAddr)
 	if err != nil {
 		log.Printf("[ERROR] Start local UI server failed: %v", err)
 		os.Exit(1)
 	}
 	log.Printf("[READY] Local GUI server listening at %s", url)
+
+	// Confirm config identity & readiness to launching non-admin instance before it closes.
+	if *handoffEvent != "" {
+		if err := proc.SignalHandoffEvent(*handoffEvent); err != nil {
+			log.Printf("[WARN]  Failed to signal elevation handoff event: %v", err)
+		}
+	}
 
 	if *autostart && proc.IsAdmin() && !*headless {
 		if err := mgr.StartEngine(); err != nil {
@@ -159,6 +223,16 @@ func main() {
 	}
 	wv.SetSize(int(minW), int(minH), webview2.HintMin)
 
+	// Deliver short-lived, single-use session bootstrap nonces strictly via WebView2's private native IPC bridge
+	// (never in URLs, logs, or unauthenticated HTTP responses).
+	if err := wv.Bind("__mpIssueAuthNonce", func() (string, error) {
+		return srv.IssueBootstrapNonce(), nil
+	}); err != nil {
+		log.Printf("[ERROR] Failed to bind native auth channel: %v", err)
+		doQuit()
+		os.Exit(1)
+	}
+
 	hwnd := uintptr(wv.Window())
 	trayCtrl = tray.Attach(hwnd, tray.Callbacks{
 		ShouldCloseToTray: func() bool {
@@ -169,7 +243,7 @@ func main() {
 		},
 		OnToggleEngine: func() {
 			if mgr.IsRunning() {
-				mgr.StopEngine()
+				_ = mgr.StopEngine()
 			} else {
 				_ = mgr.StartEngine()
 			}
@@ -177,75 +251,19 @@ func main() {
 		OnQuit: doQuit,
 	})
 
-	// Keep tray icon status synchronized with engine state.
-	trayCtrl.UpdateState(mgr.IsRunning())
-	prevNotify := func() {
-		trayCtrl.UpdateState(mgr.IsRunning())
-	}
+	st := mgr.Status()
+	trayCtrl.UpdateStatus(st.EngineRunning, st.EngineError)
 	mgr.SetOnStateChange(func() {
-		prevNotify()
+		cur := mgr.Status()
+		if trayCtrl != nil {
+			trayCtrl.UpdateStatus(cur.EngineRunning, cur.EngineError)
+		}
+		srv.NotifyChange()
 	})
-	// Re-hook SSE wake + tray icon update cleanly.
-	srv = rewireStateHook(srv, mgr, trayCtrl)
 
 	wv.Navigate(url)
 	wv.Run()
 	doQuit()
-}
-
-func rewireStateHook(srv *server.Server, mgr *app.Manager, trayCtrl *tray.Controller) *server.Server {
-	mgr.SetOnStateChange(func() {
-		if trayCtrl != nil {
-			trayCtrl.UpdateState(mgr.IsRunning())
-		}
-		srv.NotifyChange()
-	})
-	return srv
-}
-
-type asyncMultiWriter struct {
-	ch chan string
-}
-
-func (w *asyncMultiWriter) Write(p []byte) (int, error) {
-	select {
-	case w.ch <- string(p):
-	default:
-	}
-	return len(p), nil
-}
-
-func setupFileAndStoreLogger(logPath string, store *telemetry.Store) func() {
-	var file *os.File
-	if logPath != "" {
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err == nil {
-			file = f
-		}
-	}
-
-	aw := &asyncMultiWriter{ch: make(chan string, 1024)}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for msg := range aw.ch {
-			_, _ = store.Write([]byte(msg))
-			if file != nil {
-				_, _ = io.WriteString(file, msg)
-			}
-		}
-	}()
-
-	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
-	log.SetOutput(aw)
-
-	return func() {
-		close(aw.ch)
-		<-done
-		if file != nil {
-			_ = file.Close()
-		}
-	}
 }
 
 func fileExists(p string) bool {

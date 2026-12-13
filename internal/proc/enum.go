@@ -5,18 +5,27 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 const (
 	th32csSnapProcess = 0x00000002
 	maxPath           = 260
+
+	eventModifyState = 0x0002
+	waitObject0      = 0x00000000
+	waitTimeout      = 0x00000102
 )
 
 var (
 	procCreateToolhelp32Snapshot = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW          = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW           = kernel32.NewProc("Process32NextW")
+	procCreateEventW             = kernel32.NewProc("CreateEventW")
+	procOpenEventW               = kernel32.NewProc("OpenEventW")
+	procSetEvent                 = kernel32.NewProc("SetEvent")
+	procWaitForSingleObject      = kernel32.NewProc("WaitForSingleObject")
 	procShellExecuteW            = shell32.NewProc("ShellExecuteW")
 )
 
@@ -99,8 +108,18 @@ func ListRunningProcesses() ([]RunningProcess, error) {
 	return result, nil
 }
 
-// RelaunchAsAdmin triggers a UAC elevation prompt to launch exePath with Administrator privileges.
-func RelaunchAsAdmin(exePath, args, workDir string) error {
+// FormatWindowsArgs safely escapes command-line arguments containing spaces or quotes for ShellExecuteW.
+func FormatWindowsArgs(args []string) string {
+	escaped := make([]string, 0, len(args))
+	for _, a := range args {
+		escaped = append(escaped, syscall.EscapeArg(a))
+	}
+	return strings.Join(escaped, " ")
+}
+
+// RelaunchAsAdmin triggers a UAC elevation prompt to launch exePath with Administrator privileges
+// and properly quoted command-line arguments (preserving custom config paths with spaces).
+func RelaunchAsAdmin(exePath string, args []string, workDir string) error {
 	verbPtr, err := syscall.UTF16PtrFromString("runas")
 	if err != nil {
 		return err
@@ -109,9 +128,10 @@ func RelaunchAsAdmin(exePath, args, workDir string) error {
 	if err != nil {
 		return err
 	}
+	joinedArgs := FormatWindowsArgs(args)
 	var argsPtr *uint16
-	if args != "" {
-		argsPtr, err = syscall.UTF16PtrFromString(args)
+	if joinedArgs != "" {
+		argsPtr, err = syscall.UTF16PtrFromString(joinedArgs)
 		if err != nil {
 			return err
 		}
@@ -134,6 +154,55 @@ func RelaunchAsAdmin(exePath, args, workDir string) error {
 	)
 	if r1 <= 32 {
 		return fmt.Errorf("ShellExecuteW runas failed (code=%d): %w", r1, callErr)
+	}
+	return nil
+}
+
+// CreateHandoffEvent creates a manual-reset named Win32 event so a newly launched elevated instance
+// can confirm it loaded the expected configuration before the previous instance exits.
+func CreateHandoffEvent(name string) (syscall.Handle, error) {
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	h, _, callErr := procCreateEventW.Call(0, 1, 0, uintptr(unsafe.Pointer(namePtr)))
+	if h == 0 {
+		return 0, fmt.Errorf("CreateEventW(%q) failed: %w", name, callErr)
+	}
+	return syscall.Handle(h), nil
+}
+
+// WaitForHandoffEvent waits up to timeout for the handoff event to be signaled.
+func WaitForHandoffEvent(h syscall.Handle, timeout time.Duration) (bool, error) {
+	ms := uint32(timeout / time.Millisecond)
+	if ms == 0 {
+		ms = 1
+	}
+	res, _, callErr := procWaitForSingleObject.Call(uintptr(h), uintptr(ms))
+	switch res {
+	case waitObject0:
+		return true, nil
+	case waitTimeout:
+		return false, nil
+	default:
+		return false, fmt.Errorf("WaitForSingleObject failed (res=0x%x): %w", res, callErr)
+	}
+}
+
+// SignalHandoffEvent signals a named handoff event created by the previous process instance.
+func SignalHandoffEvent(name string) error {
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	h, _, callErr := procOpenEventW.Call(eventModifyState, 0, uintptr(unsafe.Pointer(namePtr)))
+	if h == 0 {
+		return fmt.Errorf("OpenEventW(%q) failed: %w", name, callErr)
+	}
+	defer syscall.CloseHandle(syscall.Handle(h))
+	r1, _, setErr := procSetEvent.Call(h)
+	if r1 == 0 {
+		return fmt.Errorf("SetEvent(%q) failed: %w", name, setErr)
 	}
 	return nil
 }

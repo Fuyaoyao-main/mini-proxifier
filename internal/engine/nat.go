@@ -255,15 +255,16 @@ func IsLocalControlUDPPort(port uint16) bool {
 	}
 }
 
-// NATKey uniquely identifies an active redirected TCP stream on both forward and reverse paths.
-// Forward: client(ClientIP:ClientPort) -> remote(OrigDstIP:OrigDstPort)
-// Reverse: proxy(ClientIP:redirectPort) -> remote-alias(OrigDstIP:ClientPort)
+// NATKey identifies the reflected client endpoint (ClientIP:ClientPort).
+// Combined with OrigDstIP verification and a unique per-connection generation token (Gen),
+// reverse reflection, accept claiming, and deferred close cannot alias across reused ports.
 type NATKey struct {
 	ClientIP   netip.Addr
 	ClientPort uint16
 }
 
 type NATEntry struct {
+	Gen         uint64
 	OrigDstIP   netip.Addr
 	OrigDstPort uint16
 	PID         uint32
@@ -272,13 +273,17 @@ type NATEntry struct {
 	RuleName    string
 	ProxyKey    string
 	Proxy       config.ProxyConfig
+	IsSystemDNS bool
 	Active      bool
 	LastSeen    time.Time
 	ClosedAt    time.Time
 }
 
+// NATTable stores redirected TCP flows and only ever returns value snapshots so
+// callers never read mutable fields outside the lock.
 type NATTable struct {
 	mu      sync.RWMutex
+	nextGen uint64
 	entries map[NATKey]*NATEntry
 }
 
@@ -288,50 +293,124 @@ func NewNATTable() *NATTable {
 	}
 }
 
-func (t *NATTable) Get(key NATKey) (*NATEntry, bool) {
+// Put inserts or replaces an entry for key and assigns it a unique monotonic generation ID.
+func (t *NATTable) Put(key NATKey, entry NATEntry) uint64 {
+	t.mu.Lock()
+	t.nextGen++
+	gen := t.nextGen
+	cp := entry
+	cp.Gen = gen
+	cp.LastSeen = time.Now()
+	cp.Active = false
+	cp.ClosedAt = time.Time{}
+	t.entries[key] = &cp
+	t.mu.Unlock()
+	return gen
+}
+
+// GetSnapshot returns a race-free value copy of the entry for key.
+func (t *NATTable) GetSnapshot(key NATKey) (NATEntry, bool) {
 	t.mu.RLock()
 	e, ok := t.entries[key]
+	if !ok {
+		t.mu.RUnlock()
+		return NATEntry{}, false
+	}
+	snap := *e
 	t.mu.RUnlock()
-	return e, ok
+	return snap, true
 }
 
-func (t *NATTable) Put(key NATKey, entry *NATEntry) {
-	t.mu.Lock()
-	entry.LastSeen = time.Now()
-	t.entries[key] = entry
-	t.mu.Unlock()
-}
+// LookupReverse validates both key AND origDstIP atomically under lock for the return path
+// from our local redirect listener, touching LastSeen and marking ClosedAt on FIN/RST.
+func (t *NATTable) LookupReverse(clientIP netip.Addr, clientPort uint16, origDstIP netip.Addr, isFinOrRst bool) (NATEntry, bool) {
+	key := NATKey{ClientIP: clientIP.Unmap(), ClientPort: clientPort}
+	wantDst := origDstIP.Unmap()
 
-func (t *NATTable) Touch(key NATKey) {
 	t.mu.Lock()
-	if e, ok := t.entries[key]; ok {
-		e.LastSeen = time.Now()
+	e, ok := t.entries[key]
+	if !ok || e.OrigDstIP.Unmap() != wantDst {
+		t.mu.Unlock()
+		return NATEntry{}, false
 	}
-	t.mu.Unlock()
-}
-
-func (t *NATTable) MarkActive(key NATKey) {
-	t.mu.Lock()
-	if e, ok := t.entries[key]; ok {
-		e.Active = true
-		e.ClosedAt = time.Time{}
-		e.LastSeen = time.Now()
+	now := time.Now()
+	e.LastSeen = now
+	if isFinOrRst {
+		e.ClosedAt = now
 	}
+	snap := *e
 	t.mu.Unlock()
+	return snap, true
 }
 
-func (t *NATTable) MarkInactiveClosed(key NATKey) {
+// MatchForward atomically checks whether an outbound client packet belongs to an existing
+// tracked NAT flow, updating timestamps/closed state inside the lock.
+// If a new SYN arrives for a stale or mismatched entry, that stale entry is evicted and evictedStale=true.
+func (t *NATTable) MatchForward(key NATKey, dstIP netip.Addr, dstPort uint16, isPureSYN, isFinOrRst bool) (matched bool, evictedStale bool) {
+	wantDst := dstIP.Unmap()
+
 	t.mu.Lock()
-	if e, ok := t.entries[key]; ok {
-		e.Active = false
-		e.ClosedAt = time.Now()
+	defer t.mu.Unlock()
+
+	e, ok := t.entries[key]
+	if !ok {
+		return false, false
 	}
-	t.mu.Unlock()
+	if e.OrigDstIP.Unmap() == wantDst && e.OrigDstPort == dstPort && (!isPureSYN || e.Active || e.ClosedAt.IsZero()) {
+		now := time.Now()
+		e.LastSeen = now
+		if isFinOrRst {
+			e.ClosedAt = now
+		}
+		return true, false
+	}
+	if isPureSYN {
+		delete(t.entries, key)
+		return false, true
+	}
+	return false, false
 }
 
-func (t *NATTable) MarkClosed(key NATKey) {
+// Claim atomically looks up key, verifies expectedOrigDstIP (when valid), marks the entry active,
+// and returns a snapshot carrying its unique generation ID for safe deferred release.
+func (t *NATTable) Claim(key NATKey, expectedOrigDstIP netip.Addr) (NATEntry, bool) {
 	t.mu.Lock()
-	if e, ok := t.entries[key]; ok {
+	e, ok := t.entries[key]
+	if !ok {
+		t.mu.Unlock()
+		return NATEntry{}, false
+	}
+	if expectedOrigDstIP.IsValid() && e.OrigDstIP.Unmap() != expectedOrigDstIP.Unmap() {
+		t.mu.Unlock()
+		return NATEntry{}, false
+	}
+	e.Active = true
+	e.ClosedAt = time.Time{}
+	e.LastSeen = time.Now()
+	snap := *e
+	t.mu.Unlock()
+	return snap, true
+}
+
+// MarkInactiveClosed releases key ONLY if its current generation matches gen,
+// preventing a delayed close of an old connection from corrupting a new connection reusing the port.
+func (t *NATTable) MarkInactiveClosed(key NATKey, gen uint64) bool {
+	t.mu.Lock()
+	e, ok := t.entries[key]
+	if !ok || e.Gen != gen {
+		t.mu.Unlock()
+		return false
+	}
+	e.Active = false
+	e.ClosedAt = time.Now()
+	t.mu.Unlock()
+	return true
+}
+
+// MarkClosed records ClosedAt if gen is 0 or matches the current entry's generation.
+func (t *NATTable) MarkClosed(key NATKey, gen uint64) {
+	t.mu.Lock()
+	if e, ok := t.entries[key]; ok && (gen == 0 || e.Gen == gen) {
 		e.ClosedAt = time.Now()
 	}
 	t.mu.Unlock()
@@ -347,9 +426,7 @@ func (t *NATTable) Sweep(now time.Time, closedGrace, idleTTL time.Duration) int 
 	removed := 0
 	t.mu.Lock()
 	for k, e := range t.entries {
-		// Never evict a NAT entry while handleRedirectedConn still owns the live socket;
-		// evicting it early prevents subsequent FIN/RST/data packets from reflecting back
-		// to the local redirect listener and turns the connection into a permanent zombie.
+		// Never evict a NAT entry while handleRedirectedConn still owns the live socket.
 		if e.Active {
 			continue
 		}

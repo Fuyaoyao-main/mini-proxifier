@@ -23,6 +23,14 @@ type Result struct {
 	Protocol Protocol
 }
 
+type parseStatus uint8
+
+const (
+	parseInvalid parseStatus = iota
+	parseNeedMore
+	parseComplete
+)
+
 // PrefixConn replays already-peeked bytes before reading from the underlying net.Conn.
 type PrefixConn struct {
 	net.Conn
@@ -47,135 +55,165 @@ func (c *PrefixConn) CloseWrite() error {
 
 const maxSniffBytes = 8192
 
-// Peek peeks the initial client payload within timeout, attempts to extract TLS SNI or HTTP Host,
-// and returns a wrapped net.Conn that transparently replays the peeked bytes.
+// Peek peeks the initial client payload within timeout, incrementally reading until TLS SNI
+// or HTTP Host is confirmed, deemed impossible, or maxSniffBytes/timeout is reached.
+// All peeked bytes are replayed losslessly through the returned net.Conn.
 func Peek(conn net.Conn, timeout time.Duration) (net.Conn, Result) {
 	if timeout <= 0 {
 		timeout = 250 * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
 	_ = conn.SetReadDeadline(deadline)
-	buf := make([]byte, maxSniffBytes)
-	n, err := conn.Read(buf)
 
-	if n == 0 {
-		_ = conn.SetReadDeadline(time.Time{})
-		// Server-speaks-first protocol or idle connection; fall back to raw IP.
+	buf := make([]byte, maxSniffBytes)
+	total := 0
+
+	for total < maxSniffBytes && time.Now().Before(deadline) {
+		n, err := conn.Read(buf[total:maxSniffBytes])
+		if n > 0 {
+			total += n
+			peeked := buf[:total]
+
+			tlsHost, tlsSt := parseTLSSNIState(peeked)
+			if tlsSt == parseComplete {
+				_ = conn.SetReadDeadline(time.Time{})
+				return &PrefixConn{Conn: conn, prefix: peeked}, Result{Host: tlsHost, Protocol: ProtoTLS}
+			}
+
+			httpHost, httpSt := parseHTTPHostState(peeked)
+			if httpSt == parseComplete {
+				_ = conn.SetReadDeadline(time.Time{})
+				return &PrefixConn{Conn: conn, prefix: peeked}, Result{Host: httpHost, Protocol: ProtoHTTP}
+			}
+
+			if tlsSt == parseInvalid && httpSt == parseInvalid {
+				break
+			}
+		}
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
-				return conn, Result{}
+				break
 			}
-		}
-		return conn, Result{}
-	}
-
-	total := n
-	if host, ok := ParseTLSSNI(buf[:total]); ok {
-		_ = conn.SetReadDeadline(time.Time{})
-		return &PrefixConn{Conn: conn, prefix: buf[:total]}, Result{Host: host, Protocol: ProtoTLS}
-	}
-
-	// Modern Chrome TLS 1.3 post-quantum (X25519MLKEM768) ClientHello records are ~1.8-2.5KB
-	// and span multiple TCP segments, often placing the SNI extension in the second segment.
-	// When the first read holds an incomplete TLS handshake record, keep reading until SNI
-	// is extracted or the complete record arrives (bounded by maxSniffBytes and deadline).
-	if total >= 5 && buf[0] == 0x16 && buf[1] == 0x03 {
-		wantLen := 5 + int(binary.BigEndian.Uint16(buf[3:5]))
-		if wantLen > maxSniffBytes {
-			wantLen = maxSniffBytes
-		}
-		for total < wantLen && err == nil && time.Now().Before(deadline) {
-			m, rerr := conn.Read(buf[total:wantLen])
-			if m > 0 {
-				total += m
-				if host, ok := ParseTLSSNI(buf[:total]); ok {
-					_ = conn.SetReadDeadline(time.Time{})
-					return &PrefixConn{Conn: conn, prefix: buf[:total]}, Result{Host: host, Protocol: ProtoTLS}
-				}
-			}
-			err = rerr
+			break
 		}
 	}
 
 	_ = conn.SetReadDeadline(time.Time{})
-	peeked := buf[:total]
-	wrapped := &PrefixConn{Conn: conn, prefix: peeked}
-
-	if host, ok := ParseTLSSNI(peeked); ok {
-		return wrapped, Result{Host: host, Protocol: ProtoTLS}
+	if total == 0 {
+		return conn, Result{}
 	}
-	if host, ok := ParseHTTPHost(peeked); ok {
-		return wrapped, Result{Host: host, Protocol: ProtoHTTP}
-	}
-	return wrapped, Result{}
+	return &PrefixConn{Conn: conn, prefix: buf[:total]}, Result{}
 }
 
-// ParseTLSSNI extracts the SNI hostname from a TLS ClientHello record.
+// ParseTLSSNI extracts a validated SNI hostname from a TLS ClientHello record.
 func ParseTLSSNI(data []byte) (string, bool) {
-	// TLS Record Header: ContentType(1)=0x16, Version(2)=0x03xx, Length(2)
-	if len(data) < 5 || data[0] != 0x16 || data[1] != 0x03 {
-		return "", false
+	host, st := parseTLSSNIState(data)
+	return host, st == parseComplete
+}
+
+func parseTLSSNIState(data []byte) (string, parseStatus) {
+	if len(data) == 0 {
+		return "", parseNeedMore
 	}
+	// TLS Record Header: ContentType(1)=0x16, Version(2)=0x03xx, Length(2)
+	if data[0] != 0x16 {
+		return "", parseInvalid
+	}
+	if len(data) < 2 {
+		return "", parseNeedMore
+	}
+	if data[1] != 0x03 {
+		return "", parseInvalid
+	}
+	if len(data) < 5 {
+		return "", parseNeedMore
+	}
+
 	recordLen := int(binary.BigEndian.Uint16(data[3:5]))
+	if recordLen == 0 {
+		return "", parseInvalid
+	}
 	end := 5 + recordLen
-	if end > len(data) {
+	haveFullRecord := len(data) >= end
+	if !haveFullRecord {
 		end = len(data)
 	}
 	p := data[5:end]
 
+	needOrInvalid := func() parseStatus {
+		if !haveFullRecord {
+			return parseNeedMore
+		}
+		return parseInvalid
+	}
+
 	// Handshake Header: Type(1)=0x01 (ClientHello), Length(3)
-	if len(p) < 4 || p[0] != 0x01 {
-		return "", false
+	if len(p) < 1 {
+		return "", needOrInvalid()
+	}
+	if p[0] != 0x01 {
+		return "", parseInvalid
+	}
+	if len(p) < 4 {
+		return "", needOrInvalid()
 	}
 	hsLen := int(p[1])<<16 | int(p[2])<<8 | int(p[3])
 	p = p[4:]
+	haveFullHandshake := len(p) >= hsLen
 	if hsLen < len(p) {
 		p = p[:hsLen]
+	}
+	needMore := func() parseStatus {
+		if !haveFullRecord || !haveFullHandshake {
+			return parseNeedMore
+		}
+		return parseInvalid
 	}
 
 	// ClientVersion(2) + Random(32)
 	if len(p) < 34 {
-		return "", false
+		return "", needMore()
 	}
 	p = p[34:]
 
 	// SessionID: Len(1) + bytes
 	if len(p) < 1 {
-		return "", false
+		return "", needMore()
 	}
 	sidLen := int(p[0])
 	if len(p) < 1+sidLen {
-		return "", false
+		return "", needMore()
 	}
 	p = p[1+sidLen:]
 
 	// CipherSuites: Len(2) + bytes
 	if len(p) < 2 {
-		return "", false
+		return "", needMore()
 	}
 	csLen := int(binary.BigEndian.Uint16(p[0:2]))
 	if len(p) < 2+csLen {
-		return "", false
+		return "", needMore()
 	}
 	p = p[2+csLen:]
 
 	// CompressionMethods: Len(1) + bytes
 	if len(p) < 1 {
-		return "", false
+		return "", needMore()
 	}
 	compLen := int(p[0])
 	if len(p) < 1+compLen {
-		return "", false
+		return "", needMore()
 	}
 	p = p[1+compLen:]
 
 	// Extensions: TotalLen(2)
 	if len(p) < 2 {
-		return "", false
+		return "", needMore()
 	}
 	extTotal := int(binary.BigEndian.Uint16(p[0:2]))
 	p = p[2:]
+	haveAllExt := len(p) >= extTotal
 	if extTotal < len(p) {
 		p = p[:extTotal]
 	}
@@ -185,39 +223,47 @@ func ParseTLSSNI(data []byte) (string, bool) {
 		extLen := int(binary.BigEndian.Uint16(p[2:4]))
 		p = p[4:]
 		if extLen > len(p) {
-			break
+			if !haveFullRecord || !haveFullHandshake || !haveAllExt {
+				return "", parseNeedMore
+			}
+			return "", parseInvalid
 		}
 		if extType == 0x0000 { // server_name
 			ext := p[:extLen]
 			if len(ext) < 2 {
-				return "", false
+				return "", parseInvalid
 			}
 			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
 			ext = ext[2:]
-			if listLen < len(ext) {
-				ext = ext[:listLen]
+			if listLen > len(ext) {
+				return "", parseInvalid
 			}
+			ext = ext[:listLen]
 			for len(ext) >= 3 {
 				nameType := ext[0]
 				nameLen := int(binary.BigEndian.Uint16(ext[1:3]))
 				ext = ext[3:]
 				if nameLen > len(ext) {
-					return "", false
+					return "", parseInvalid
 				}
 				if nameType == 0x00 { // host_name
-					host := strings.TrimSpace(string(ext[:nameLen]))
-					if host != "" && net.ParseIP(host) == nil {
-						return host, true
+					host := strings.TrimSuffix(strings.TrimSpace(string(ext[:nameLen])), ".")
+					if IsValidHostname(host) {
+						return host, parseComplete
 					}
-					return "", false
+					return "", parseInvalid
 				}
 				ext = ext[nameLen:]
 			}
-			return "", false
+			return "", parseInvalid
 		}
 		p = p[extLen:]
 	}
-	return "", false
+
+	if !haveFullRecord || !haveFullHandshake || !haveAllExt {
+		return "", parseNeedMore
+	}
+	return "", parseInvalid
 }
 
 var httpMethods = [][]byte{
@@ -231,24 +277,61 @@ var httpMethods = [][]byte{
 	[]byte("CONNECT "),
 }
 
-// ParseHTTPHost extracts the Host header (without port) from a plaintext HTTP/1.x request.
+// ParseHTTPHost extracts a validated Host header (without port) from a plaintext HTTP/1.x request.
+// Only newline-terminated Host header lines are accepted so split writes are never truncated.
 func ParseHTTPHost(data []byte) (string, bool) {
+	host, st := parseHTTPHostState(data)
+	return host, st == parseComplete
+}
+
+func parseHTTPHostState(data []byte) (string, parseStatus) {
+	if len(data) == 0 {
+		return "", parseNeedMore
+	}
+
 	matched := false
+	couldMatch := false
 	for _, m := range httpMethods {
-		if bytes.HasPrefix(data, m) {
-			matched = true
-			break
+		if len(data) >= len(m) {
+			if bytes.HasPrefix(data, m) {
+				matched = true
+				break
+			}
+		} else if bytes.HasPrefix(m, data) {
+			couldMatch = true
 		}
 	}
 	if !matched {
-		return "", false
+		if couldMatch {
+			return "", parseNeedMore
+		}
+		return "", parseInvalid
 	}
 
-	lines := bytes.Split(data, []byte("\n"))
-	for i := 1; i < len(lines); i++ {
-		line := strings.TrimRight(string(lines[i]), "\r")
+	// Find end of request line.
+	firstNL := bytes.IndexByte(data, '\n')
+	if firstNL < 0 {
+		return "", parseNeedMore
+	}
+	reqLine := strings.TrimRight(string(data[:firstNL]), "\r")
+	if !strings.Contains(reqLine, " HTTP/") {
+		return "", parseInvalid
+	}
+
+	// Scan only complete '\n'-terminated header lines.
+	rest := data[firstNL+1:]
+	for len(rest) > 0 {
+		nl := bytes.IndexByte(rest, '\n')
+		if nl < 0 {
+			// Trailing incomplete header line; wait for more bytes.
+			return "", parseNeedMore
+		}
+		line := strings.TrimRight(string(rest[:nl]), "\r")
+		rest = rest[nl+1:]
+
 		if line == "" {
-			break
+			// Reached end of HTTP header block without a Host header.
+			return "", parseInvalid
 		}
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 {
@@ -257,20 +340,59 @@ func ParseHTTPHost(data []byte) (string, bool) {
 		if strings.EqualFold(strings.TrimSpace(line[:colon]), "Host") {
 			raw := strings.TrimSpace(line[colon+1:])
 			if raw == "" {
-				return "", false
+				return "", parseInvalid
 			}
 			host := raw
 			if h, _, err := net.SplitHostPort(raw); err == nil {
 				host = h
 			}
-			host = strings.Trim(host, "[]")
-			if host != "" && net.ParseIP(host) == nil {
-				return host, true
+			host = strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+			if IsValidHostname(host) {
+				return host, parseComplete
 			}
-			return "", false
+			return "", parseInvalid
 		}
 	}
-	return "", false
+
+	return "", parseNeedMore
+}
+
+// IsValidHostname verifies that host is a safe DNS domain name (not an IP literal,
+// containing no CR/LF, whitespace, control characters, or path/authority delimiters).
+func IsValidHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '/', '\\', '@', ':', '?', '#', '[', ']', '%':
+			return false
+		}
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Ensure io.Reader compatibility check at compile time.

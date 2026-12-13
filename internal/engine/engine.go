@@ -8,12 +8,14 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"mini-proxifier/internal/config"
@@ -31,7 +33,55 @@ const (
 
 	defaultRelayHalfCloseTimeout = 10 * time.Second
 	defaultRelayIdleTimeout      = 3 * time.Minute
+
+	sockCacheFastTTL  = 15 * time.Second
+	sockCacheSweepTTL = 30 * time.Second
+
+	maxConsecutiveTransientLoopErrs = 16
+	upstreamProbeConcurrency        = 4
 )
+
+var (
+	errRelayTimeout = errors.New("relay idle/half-close timeout")
+)
+
+// Driver abstracts WinDivert initialization and handle creation for testability.
+type Driver interface {
+	Init() error
+	Open(filter string, layer windivert.Layer, priority int16, flags uint64) (windivert.PacketHandle, error)
+	CalcChecksums(pkt []byte, addr *windivert.Address, flags uint64) bool
+}
+
+type winDivertDriver struct{}
+
+func (winDivertDriver) Init() error { return windivert.Init("") }
+func (winDivertDriver) Open(filter string, layer windivert.Layer, priority int16, flags uint64) (windivert.PacketHandle, error) {
+	return windivert.Open(filter, layer, priority, flags)
+}
+func (winDivertDriver) CalcChecksums(pkt []byte, addr *windivert.Address, flags uint64) bool {
+	return windivert.CalcChecksums(pkt, addr, flags)
+}
+
+// ReadyInfo reports verified engine startup state once all packet loops are running.
+type ReadyInfo struct {
+	RedirectPort  uint16
+	IPv6Supported bool
+	IPv6Warning   string
+	SysProxyError string
+}
+
+// HealthSnapshot exposes runtime engine diagnostics (send errors, IPv6 mode, unresolved owner counts, sysproxy state).
+type HealthSnapshot struct {
+	IPv6Supported        bool
+	IPv6Warning          string
+	SendErrors           int64
+	LastSendError        string
+	UnresolvedOwnerCount int64
+	SysProxyGuardActive  bool
+	SysProxySuppressed   int64
+	SysProxyError        string
+	SysProxyConflict     string
+}
 
 type sockCacheKey struct {
 	Proto     uint8
@@ -55,10 +105,15 @@ type Engine struct {
 	cfgPtr       atomic.Pointer[config.Config]
 	redirectPort uint16
 	selfPID      uint32
+	driver       Driver
+	listenFn     func(network, address string) (net.Listener, error)
+	dialProbeFn  func(ctx context.Context, addr string, timeout time.Duration) error
 	resolver     *proc.Resolver
 	nat          *NATTable
 	store        *telemetry.Store
 	sysGuard     *sysproxy.Guard
+	onReady      func(ReadyInfo)
+	onStateChg   func()
 	sockMu       sync.RWMutex
 	sockCache    map[sockCacheKey]sockCacheVal
 	udpLogMu     sync.Mutex
@@ -73,8 +128,8 @@ type Engine struct {
 
 	netSendMu  sync.RWMutex
 	netClosed  bool
-	netHandle  *windivert.Handle
-	sockHandle *windivert.Handle
+	netHandle  windivert.PacketHandle
+	sockHandle windivert.PacketHandle
 	ln4        net.Listener
 	ln6        net.Listener
 	wg         sync.WaitGroup
@@ -82,6 +137,19 @@ type Engine struct {
 	connMu      sync.Mutex
 	stopping    bool
 	activeConns map[net.Conn]struct{}
+
+	healthMu         sync.RWMutex
+	ipv6Supported    bool
+	ipv6Warning      string
+	lastSendErr      string
+	lastSendLogAt    time.Time
+	lastSysProxyStop sysproxy.StopResult
+	sendErrors       atomic.Int64
+	unresolvedOwners atomic.Int64
+
+	fatalMu     sync.Mutex
+	fatalErr    error
+	runCancelFn context.CancelCauseFunc
 }
 
 func New(cfg *config.Config) *Engine {
@@ -92,56 +160,89 @@ func NewWithStore(cfg *config.Config, store *telemetry.Store) *Engine {
 	return NewWithCallbacks(cfg, store, nil)
 }
 
-func NewWithCallbacks(cfg *config.Config, store *telemetry.Store, onSysProxyChange func()) *Engine {
+func NewWithCallbacks(cfg *config.Config, store *telemetry.Store, onStateChange func()) *Engine {
 	e := &Engine{
 		redirectPort: cfg.RedirectPort,
 		selfPID:      uint32(os.Getpid()),
-		resolver:     proc.NewResolver(),
-		nat:          NewNATTable(),
-		store:        store,
-		sysGuard:     sysproxy.NewGuard(onSysProxyChange),
-		sockCache:    make(map[sockCacheKey]sockCacheVal, 512),
-		udpLastLog:   make(map[udpLogKey]time.Time, 64),
-		missLastLog:  make(map[string]time.Time, 32),
-		dnsSem:       make(chan struct{}, 128),
-		dnsCache:     NewDNSCache(),
-		dohPool:      NewDoHClientPool(),
-		proxyPIDs:    make(map[uint32]struct{}, 4),
-		activeConns:  make(map[net.Conn]struct{}, 64),
+		driver:       winDivertDriver{},
+		listenFn:     net.Listen,
+		dialProbeFn: func(ctx context.Context, addr string, timeout time.Duration) error {
+			d := net.Dialer{Timeout: timeout}
+			c, err := d.DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return err
+			}
+			_ = c.Close()
+			return nil
+		},
+		resolver:    proc.NewResolver(),
+		nat:         NewNATTable(),
+		store:       store,
+		sysGuard:    sysproxy.NewGuard(onStateChange),
+		onStateChg:  onStateChange,
+		sockCache:   make(map[sockCacheKey]sockCacheVal, 512),
+		udpLastLog:  make(map[udpLogKey]time.Time, 64),
+		missLastLog: make(map[string]time.Time, 32),
+		dnsSem:      make(chan struct{}, 128),
+		dnsCache:    NewDNSCache(),
+		dohPool:     NewDoHClientPool(),
+		proxyPIDs:   make(map[uint32]struct{}, 4),
+		activeConns: make(map[net.Conn]struct{}, 64),
 	}
 	e.cfgPtr.Store(cfg.Clone())
 	e.refreshLocalProxyPIDs(cfg)
 	return e
 }
 
+// SetOnReady registers a callback invoked once listeners and WinDivert loops are actively running.
+func (e *Engine) SetOnReady(fn func(ReadyInfo)) {
+	e.onReady = fn
+}
+
 // ReloadConfig atomically swaps rules, proxies, SNI, QUIC, DNS, and system-proxy takeover settings while running.
-func (e *Engine) ReloadConfig(cfg *config.Config) {
+func (e *Engine) ReloadConfig(cfg *config.Config) error {
 	if cfg == nil {
-		return
+		return nil
 	}
+	e.connMu.Lock()
+	if e.stopping {
+		e.connMu.Unlock()
+		return fmt.Errorf("engine is stopping")
+	}
+	e.connMu.Unlock()
+
 	cloned := cfg.Clone()
 	e.cfgPtr.Store(cloned)
 	e.refreshLocalProxyPIDs(cloned)
 	e.dnsCache.Clear()
 	e.dohPool.CloseAll()
-	e.syncSystemProxy(cloned)
-	log.Printf("[READY] Rules & proxies hot-reloaded (%d rules, %d proxies, default=%s, sysproxy_takeover=%v, block_quic=%v, block_udp=%v, proxy_dns=%v, sys_dns=%s, dns_upstream=%s)",
+	spErr := e.syncSystemProxy(cloned)
+	log.Printf("[READY] Rules & proxies hot-reloaded (%d rules, %d proxies, default=%s, sysproxy_guard=%v, block_quic=%v, block_udp=%v, proxy_dns=%v, sys_dns=%s, unresolved=%s, dns_upstream=%s)",
 		len(cloned.Rules), len(cloned.Proxies), cloned.DefaultAction, cloned.DisableSystemProxy,
 		cloned.ShouldBlockQUICForProxy(), cloned.ShouldBlockUDPForProxy(), cloned.ShouldProxyDNSForProxy(),
-		cloned.EffectiveSystemDNSMode(), cloned.DNSUpstream)
+		cloned.EffectiveSystemDNSMode(), cloned.EffectiveUnresolvedOwnerPolicy(), cloned.DNSUpstream)
+	return spErr
 }
 
-func (e *Engine) syncSystemProxy(cfg *config.Config) {
+func (e *Engine) syncSystemProxy(cfg *config.Config) error {
 	if e.sysGuard == nil || cfg == nil {
-		return
+		return nil
 	}
 	if cfg.DisableSystemProxy {
 		if err := e.sysGuard.Start(cfg.ShouldRestoreSystemProxy()); err != nil {
-			log.Printf("[WARN]  System proxy takeover failed: %v", err)
+			log.Printf("[WARN]  System proxy guard start failed: %v", err)
+			return err
 		}
-	} else {
-		e.sysGuard.Stop()
+		return nil
 	}
+	res := e.sysGuard.Stop()
+	e.healthMu.Lock()
+	e.lastSysProxyStop = res
+	e.healthMu.Unlock()
+	if res.Error != "" {
+		return errors.New(res.Error)
+	}
+	return nil
 }
 
 func (e *Engine) SysProxyGuardActive() bool {
@@ -153,6 +254,31 @@ func (e *Engine) SysProxySuppressedCount() int64 {
 		return 0
 	}
 	return e.sysGuard.SuppressedCount()
+}
+
+func (e *Engine) LastSysProxyStopResult() sysproxy.StopResult {
+	e.healthMu.RLock()
+	defer e.healthMu.RUnlock()
+	return e.lastSysProxyStop
+}
+
+func (e *Engine) Health() HealthSnapshot {
+	e.healthMu.RLock()
+	snap := HealthSnapshot{
+		IPv6Supported:        e.ipv6Supported,
+		IPv6Warning:          e.ipv6Warning,
+		SendErrors:           e.sendErrors.Load(),
+		LastSendError:        e.lastSendErr,
+		UnresolvedOwnerCount: e.unresolvedOwners.Load(),
+	}
+	e.healthMu.RUnlock()
+	if e.sysGuard != nil {
+		snap.SysProxyGuardActive = e.sysGuard.IsActive()
+		snap.SysProxySuppressed = e.sysGuard.SuppressedCount()
+		snap.SysProxyError = e.sysGuard.LastError()
+		snap.SysProxyConflict = e.sysGuard.LastConflict()
+	}
+	return snap
 }
 
 func (e *Engine) currentConfig() *config.Config {
@@ -225,8 +351,38 @@ func isKernelSystemDefaultBypass(pid uint32, match config.MatchResult) bool {
 	return pid == 4 && match.RuleName == "Default" && match.Action == config.ActionProxy
 }
 
+func (e *Engine) reportFatal(err error) {
+	if err == nil {
+		return
+	}
+	e.fatalMu.Lock()
+	if e.fatalErr == nil {
+		e.fatalErr = err
+		cancel := e.runCancelFn
+		e.fatalMu.Unlock()
+		log.Printf("[ERROR] Fatal engine loop error, triggering automatic shutdown: %v", err)
+		if cancel != nil {
+			cancel(err)
+		}
+		if e.onStateChg != nil {
+			go e.onStateChg()
+		}
+		return
+	}
+	e.fatalMu.Unlock()
+}
+
+func (e *Engine) getFatalErr() error {
+	e.fatalMu.Lock()
+	defer e.fatalMu.Unlock()
+	return e.fatalErr
+}
+
+// Run starts listeners first, opens WinDivert handles last and immediately begins draining packets,
+// activates optional system proxy guard only after packet loops are live, and performs deduplicated
+// async upstream reachability probes bound to ctx.
 func (e *Engine) Run(ctx context.Context) error {
-	if err := windivert.Init(""); err != nil {
+	if err := e.driver.Init(); err != nil {
 		return err
 	}
 
@@ -234,35 +390,78 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.redirectPort = cfg.RedirectPort
 	e.refreshLocalProxyPIDs(cfg)
 
+	runCtx, runCancel := context.WithCancelCause(ctx)
+	e.fatalMu.Lock()
+	e.fatalErr = nil
+	e.runCancelFn = runCancel
+	e.fatalMu.Unlock()
+	defer runCancel(nil)
+
+	// Step 1: Bind local transparent redirect listeners BEFORE opening any WinDivert handle.
 	addrStr := fmt.Sprintf("0.0.0.0:%d", e.redirectPort)
-	ln4, err := net.Listen("tcp4", addrStr)
+	ln4, err := e.listenFn("tcp4", addrStr)
 	if err != nil {
 		return fmt.Errorf("listen tcp4 %s: %w", addrStr, err)
 	}
 	e.ln4 = ln4
+	if ta, ok := ln4.Addr().(*net.TCPAddr); ok && e.redirectPort == 0 {
+		e.redirectPort = uint16(ta.Port)
+	}
 
 	addr6Str := fmt.Sprintf("[::]:%d", e.redirectPort)
-	ln6, err6 := net.Listen("tcp6", addr6Str)
+	ln6, err6 := e.listenFn("tcp6", addr6Str)
+	ipv6Supported := err6 == nil
+	ipv6Warn := ""
+	netFilter := "outbound and !loopback and (tcp or udp)"
 	if err6 != nil {
-		log.Printf("[WARN]  IPv6 listener %s unavailable (%v); continuing with IPv4 only", addr6Str, err6)
+		if cfg.StrictDualStack {
+			_ = ln4.Close()
+			e.ln4 = nil
+			return fmt.Errorf("listen tcp6 %s failed in strict dual-stack mode: %w", addr6Str, err6)
+		}
+		ipv6Warn = fmt.Sprintf("IPv6 listener %s unavailable (%v); narrowed WinDivert filter to IPv4-only", addr6Str, err6)
+		log.Printf("[WARN]  %s", ipv6Warn)
+		netFilter = "outbound and !loopback and ip and (tcp or udp)"
 	} else {
 		e.ln6 = ln6
 	}
+	e.healthMu.Lock()
+	e.ipv6Supported = ipv6Supported
+	e.ipv6Warning = ipv6Warn
+	e.healthMu.Unlock()
 
-	// Open WinDivert SOCKET layer (sniff-only) to cache PID on TCP/UDP BIND & CONNECT immediately.
-	sockH, err := windivert.Open("tcp or udp", windivert.LayerSocket, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
+	// Step 2: Launch accept loops and sweeper before packet interception begins.
+	e.wg.Add(1)
+	go e.runAcceptLoop(runCtx, ln4, "tcp4")
+	if ln6 != nil {
+		e.wg.Add(1)
+		go e.runAcceptLoop(runCtx, ln6, "tcp6")
+	}
+
+	e.wg.Add(1)
+	go e.runSweeper(runCtx)
+
+	// Step 3: Open WinDivert SOCKET sniff layer and immediately start draining socket events.
+	sockH, err := e.driver.Open("tcp or udp", windivert.LayerSocket, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
 	if err != nil {
-		e.closeListeners()
+		runCancel(err)
+		e.shutdown()
+		e.wg.Wait()
 		return fmt.Errorf("open WinDivert SOCKET layer: %w", err)
 	}
 	e.sockHandle = sockH
+	sockReady := make(chan struct{})
+	e.wg.Add(1)
+	go e.runSocketLoop(runCtx, sockReady)
+	<-sockReady
 
-	// Open WinDivert NETWORK layer for outbound non-loopback TCP and UDP packets.
-	// Inbound downloads and loopback traffic bypass user-space completely; direct-rule UDP is re-injected immediately.
-	netH, err := windivert.Open("outbound and !loopback and (tcp or udp)", windivert.LayerNetwork, 0, 0)
+	// Step 4: Open WinDivert NETWORK layer LAST and IMMEDIATELY start runNetworkLoop
+	// so outbound traffic is drained with zero startup blocking.
+	netH, err := e.driver.Open(netFilter, windivert.LayerNetwork, 0, 0)
 	if err != nil {
-		_ = sockH.Close()
-		e.closeListeners()
+		runCancel(err)
+		e.shutdown()
+		e.wg.Wait()
 		return fmt.Errorf("open WinDivert NETWORK layer: %w", err)
 	}
 	_ = netH.SetParam(windivert.ParamQueueLength, 16384)
@@ -272,14 +471,37 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.netClosed = false
 	e.netSendMu.Unlock()
 
-	// Activate system proxy takeover guard if configured (and always stop/restore on exit).
-	e.syncSystemProxy(cfg)
-	defer e.sysGuard.Stop()
+	netReady := make(chan struct{})
+	e.wg.Add(1)
+	go e.runNetworkLoop(runCtx, netReady)
+	<-netReady
 
-	log.Printf("[READY] Mini-Proxifier active | redirect_port=%d | bypass_private=%v | sniff_sni=%v | sysproxy_takeover=%v | block_quic=%v | block_udp=%v | proxy_dns=%v | sys_dns=%s | dns_upstream=%s",
-		e.redirectPort, cfg.BypassPrivateIPs, cfg.SniffSNI, cfg.DisableSystemProxy,
+	// Step 5: Packet loops are now live; activate optional system proxy guard (always stop/restore on exit).
+	spErr := e.syncSystemProxy(cfg)
+	defer func() {
+		res := e.sysGuard.Stop()
+		e.healthMu.Lock()
+		e.lastSysProxyStop = res
+		e.healthMu.Unlock()
+	}()
+
+	spErrMsg := ""
+	if spErr != nil {
+		spErrMsg = spErr.Error()
+	}
+	if e.onReady != nil {
+		e.onReady(ReadyInfo{
+			RedirectPort:  e.redirectPort,
+			IPv6Supported: ipv6Supported,
+			IPv6Warning:   ipv6Warn,
+			SysProxyError: spErrMsg,
+		})
+	}
+
+	log.Printf("[READY] Mini-Proxifier active | redirect_port=%d | ipv6=%v | bypass_private=%v | sniff_sni=%v | sysproxy_guard=%v | block_quic=%v | block_udp=%v | proxy_dns=%v | sys_dns=%s | unresolved=%s | dns_upstream=%s",
+		e.redirectPort, ipv6Supported, cfg.BypassPrivateIPs, cfg.SniffSNI, cfg.DisableSystemProxy,
 		cfg.ShouldBlockQUICForProxy(), cfg.ShouldBlockUDPForProxy(), cfg.ShouldProxyDNSForProxy(),
-		cfg.EffectiveSystemDNSMode(), cfg.DNSUpstream)
+		cfg.EffectiveSystemDNSMode(), cfg.EffectiveUnresolvedOwnerPolicy(), cfg.DNSUpstream)
 	for _, r := range cfg.Rules {
 		if !r.IsEnabled() {
 			continue
@@ -288,43 +510,82 @@ func (e *Engine) Run(ctx context.Context) error {
 		if r.Action == config.ActionProxy {
 			p := cfg.Proxies[r.Proxy]
 			target = fmt.Sprintf("proxy:%s (%s)", r.Proxy, p.Address)
-			if c, err := net.DialTimeout("tcp", p.Address, 800*time.Millisecond); err != nil {
-				log.Printf("[WARN]  Upstream proxy %q (%s) is NOT reachable right now (%v)! Make sure your proxy client is running in non-TUN local port mode.",
-					r.Proxy, p.Address, err)
-			} else {
-				_ = c.Close()
-			}
 		}
 		log.Printf("[RULE]  %-18s processes=%v -> %s", r.Name, r.Processes, target)
 	}
 	log.Printf("[RULE]  %-18s -> %s", "Default", cfg.DefaultAction)
 
+	// Step 6: Run deduplicated, bounded-concurrency, ctx-cancellable upstream reachability probes asynchronously.
 	e.wg.Add(1)
-	go e.runAcceptLoop(ctx, ln4)
-	if ln6 != nil {
-		e.wg.Add(1)
-		go e.runAcceptLoop(ctx, ln6)
-	}
+	go func() {
+		defer e.wg.Done()
+		e.probeUpstreamsAsync(runCtx, cfg)
+	}()
 
-	e.wg.Add(1)
-	go e.runSocketLoop()
-
-	e.wg.Add(1)
-	go e.runSweeper(ctx)
-
-	e.wg.Add(1)
-	go e.runNetworkLoop(ctx)
-
-	<-ctx.Done()
+	<-runCtx.Done()
 	log.Printf("[STOP]  Shutting down WinDivert handles and listeners...")
 	e.shutdown()
 	e.wg.Wait()
-	if err := windivert.UnloadDriver(); err != nil {
-		log.Printf("[WARN]  WinDivert kernel driver service unload skipped: %v", err)
-	} else {
-		log.Printf("[STOP]  WinDivert kernel driver unloaded cleanly.")
+
+	if fErr := e.getFatalErr(); fErr != nil {
+		return fErr
 	}
 	return nil
+}
+
+func (e *Engine) probeUpstreamsAsync(ctx context.Context, cfg *config.Config) {
+	if cfg == nil || e.dialProbeFn == nil {
+		return
+	}
+	type probeTarget struct {
+		name string
+		addr string
+	}
+	seenAddr := make(map[string]struct{}, len(cfg.Proxies))
+	var targets []probeTarget
+	addTarget := func(name string) {
+		p, ok := cfg.Proxies[name]
+		if !ok || p.Address == "" {
+			return
+		}
+		if _, dup := seenAddr[p.Address]; dup {
+			return
+		}
+		seenAddr[p.Address] = struct{}{}
+		targets = append(targets, probeTarget{name: name, addr: p.Address})
+	}
+	for _, r := range cfg.Rules {
+		if r.IsEnabled() && r.Action == config.ActionProxy {
+			addTarget(r.Proxy)
+		}
+	}
+	if cfg.DefaultAction == config.ActionProxy && cfg.DefaultProxy != "" {
+		addTarget(cfg.DefaultProxy)
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	sem := make(chan struct{}, upstreamProbeConcurrency)
+	var pwg sync.WaitGroup
+	for _, t := range targets {
+		select {
+		case <-ctx.Done():
+			pwg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
+		pwg.Add(1)
+		go func(pt probeTarget) {
+			defer pwg.Done()
+			defer func() { <-sem }()
+			if err := e.dialProbeFn(ctx, pt.addr, 800*time.Millisecond); err != nil && ctx.Err() == nil {
+				log.Printf("[WARN]  Upstream proxy %q (%s) is NOT reachable right now (%v)! Make sure your proxy client is running in non-TUN local port mode.",
+					pt.name, pt.addr, err)
+			}
+		}(t)
+	}
+	pwg.Wait()
 }
 
 func (e *Engine) closeListeners() {
@@ -372,10 +633,39 @@ func (e *Engine) closeAllActiveConns() int {
 
 func (e *Engine) sendNetPacket(pkt []byte, addr *windivert.Address) {
 	e.netSendMu.RLock()
-	if !e.netClosed && e.netHandle != nil {
-		_, _ = e.netHandle.Send(pkt, addr)
+	closed := e.netClosed
+	nh := e.netHandle
+	if !closed && nh != nil {
+		_, err := nh.Send(pkt, addr)
+		e.netSendMu.RUnlock()
+		if err != nil {
+			e.recordSendError(err)
+		}
+		return
 	}
 	e.netSendMu.RUnlock()
+}
+
+func (e *Engine) recordSendError(err error) {
+	e.netSendMu.RLock()
+	closed := e.netClosed
+	e.netSendMu.RUnlock()
+	if closed {
+		return
+	}
+	count := e.sendErrors.Add(1)
+	now := time.Now()
+	shouldLog := false
+	e.healthMu.Lock()
+	e.lastSendErr = err.Error()
+	if now.Sub(e.lastSendLogAt) >= 5*time.Second {
+		e.lastSendLogAt = now
+		shouldLog = true
+	}
+	e.healthMu.Unlock()
+	if shouldLog {
+		log.Printf("[WARN]  WinDivertSend failed (total=%d): %v", count, err)
+	}
 }
 
 func (e *Engine) shutdown() {
@@ -398,14 +688,41 @@ func (e *Engine) shutdown() {
 	e.dohPool.CloseAll()
 }
 
-func (e *Engine) runSocketLoop() {
+func isTransientWinDivertErr(err error) bool {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case 122, // ERROR_INSUFFICIENT_BUFFER
+			997,  // ERROR_IO_PENDING
+			1450: // ERROR_NO_SYSTEM_RESOURCES
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) runSocketLoop(ctx context.Context, readyCh chan<- struct{}) {
 	defer e.wg.Done()
+	close(readyCh)
+
 	var addr windivert.Address
+	transient := 0
 	for {
 		_, err := e.sockHandle.Recv(nil, &addr)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if isTransientWinDivertErr(err) && transient < maxConsecutiveTransientLoopErrs {
+				transient++
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			e.reportFatal(fmt.Errorf("WinDivert SOCKET recv loop failed: %w", err))
 			return
 		}
+		transient = 0
+
 		ev := addr.Event()
 		if ev != windivert.EventSocketConnect && ev != windivert.EventSocketBind && ev != windivert.EventSocketClose {
 			continue
@@ -446,7 +763,7 @@ func (e *Engine) lookupPID(proto uint8, isV6 bool, localIP netip.Addr, localPort
 		val, ok = e.sockCache[sockCacheKey{Proto: proto, LocalIP: netip.IPv6Unspecified(), LocalPort: localPort}]
 	}
 	e.sockMu.RUnlock()
-	if ok && time.Since(val.Timestamp) < 2*time.Minute {
+	if ok && time.Since(val.Timestamp) < sockCacheFastTTL {
 		return val.PID, true
 	}
 
@@ -486,7 +803,10 @@ func (e *Engine) shouldLogUDPDrop(pid uint32, dstIP netip.Addr, dstPort uint16) 
 	return true
 }
 
-func (e *Engine) warnUnresolvedOwner(protoLabel string, dstIP netip.Addr, dstPort uint16, pid uint32, found bool) {
+func (e *Engine) warnUnresolvedOwner(protoLabel string, dstIP netip.Addr, dstPort uint16, pid uint32, found bool, policy string) {
+	if !found {
+		e.unresolvedOwners.Add(1)
+	}
 	key := fmt.Sprintf("%s:%s:%d:%d", protoLabel, dstIP.String(), dstPort, pid)
 	now := time.Now()
 	e.missLogMu.Lock()
@@ -498,14 +818,255 @@ func (e *Engine) warnUnresolvedOwner(protoLabel string, dstIP netip.Addr, dstPor
 	e.missLogMu.Unlock()
 
 	if !found {
-		log.Printf("[WARN]  Unresolved %s socket owner -> %s:%d (passed through direct)", protoLabel, dstIP.String(), dstPort)
+		log.Printf("[WARN]  Unresolved %s socket owner -> %s:%d (policy=%s)", protoLabel, dstIP.String(), dstPort, policy)
 	} else {
 		log.Printf("[WARN]  Unresolved process image for PID %d on %s -> %s:%d (matched via Default)", pid, protoLabel, dstIP.String(), dstPort)
 	}
 }
 
-func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo, addr *windivert.Address) {
+// decideSystemDNS is the single shared routing decision for Windows Dnscache (svchost.exe)
+// used by BOTH UDP:53 and TCP:53 paths so a domain gets the exact same route on both transports.
+func decideSystemDNS(cfg *config.Config, qname string) (useProxy bool, ruleName, proxyKey string, proxyCfg *config.ProxyConfig) {
+	if cfg == nil {
+		return false, "", "", nil
+	}
+	sysMode := cfg.EffectiveSystemDNSMode()
+	if sysMode == config.SystemDNSOff {
+		return false, "", "", nil
+	}
+	if sysMode == config.SystemDNSSplit && cfg.ShouldDirectSystemDNS(qname) {
+		return false, "", "", nil
+	}
+	pKey, pCfg := cfg.ResolveSystemDNSProxy()
+	if pCfg == nil {
+		return false, "", "", nil
+	}
+	return true, "SystemDNS(" + sysMode + ")", pKey, pCfg
+}
+
+type udpActionKind uint8
+
+const (
+	udpActionDirect udpActionKind = iota
+	udpActionBlock
+	udpActionProxyDNS
+	udpActionDropSilent
+)
+
+type udpDecision struct {
+	Kind        udpActionKind
+	Match       config.MatchResult
+	ProtoTag    string
+	BlockReason string
+}
+
+// decideUDP evaluates outbound UDP routing with strict precedence:
+// 1. Explicit LAN control/broadcast/multicast/link-local allowlist.
+// 2. Self / local upstream proxy loop protection.
+// 3. Unresolved PID policy (explicit direct or block, never silently overriding user policy).
+// 4. Explicit rule evaluation FIRST so ActionBlock always wins regardless of proxy-UDP switches.
+// 5. Proxy-only compatibility switches (proxy_dns_for_proxy, block_quic_for_proxy, block_udp_for_proxy).
+func decideUDP(
+	cfg *config.Config,
+	uinfo UDPPacketInfo,
+	ownerFound bool,
+	pid uint32,
+	isSelfOrLocalProxy bool,
+	pinfo proc.Info,
+	qmeta *DNSQueryMeta,
+) udpDecision {
 	// Never interfere with LAN discovery / DHCP / broadcast / multicast / link-local UDP traffic.
+	if IsLocalControlUDPPort(uinfo.DstPort) ||
+		uinfo.DstIP.IsMulticast() ||
+		uinfo.DstIP.IsLinkLocalUnicast() ||
+		uinfo.DstIP.IsLinkLocalMulticast() ||
+		uinfo.DstIP.IsUnspecified() ||
+		uinfo.DstIP == ipv4Broadcast {
+		return udpDecision{Kind: udpActionDirect}
+	}
+
+	if !ownerFound {
+		if cfg.EffectiveUnresolvedOwnerPolicy() == config.UnresolvedOwnerBlock {
+			protoTag := "UDP"
+			if uinfo.DstPort == 53 {
+				protoTag = "DNS/UDP"
+			} else if uinfo.DstPort == 443 {
+				protoTag = "QUIC/UDP"
+			}
+			return udpDecision{
+				Kind:        udpActionBlock,
+				Match:       config.MatchResult{RuleName: "UnresolvedOwner", Action: config.ActionBlock},
+				ProtoTag:    protoTag,
+				BlockReason: "unresolved process owner blocked by policy",
+			}
+		}
+		return udpDecision{Kind: udpActionDirect}
+	}
+
+	if isSelfOrLocalProxy {
+		return udpDecision{Kind: udpActionDirect}
+	}
+
+	match := cfg.Match(pinfo.Name, pinfo.Path, uinfo.DstPort)
+	if isKernelSystemDefaultBypass(pid, match) {
+		return udpDecision{Kind: udpActionDirect}
+	}
+
+	// Explicit ActionBlock ALWAYS takes effect regardless of proxy compatibility switches.
+	if match.Action == config.ActionBlock {
+		protoTag := "UDP"
+		reason := "UDP blocked by rule"
+		if uinfo.DstPort == 53 {
+			protoTag = "DNS/UDP"
+			reason = "DNS/UDP blocked by rule"
+		} else if uinfo.DstPort == 443 {
+			protoTag = "QUIC/UDP"
+			reason = "QUIC/UDP blocked by rule"
+		}
+		return udpDecision{
+			Kind:        udpActionBlock,
+			Match:       match,
+			ProtoTag:    protoTag,
+			BlockReason: reason,
+		}
+	}
+
+	// Branch 1: Outbound UDP:53 (DNS).
+	if uinfo.DstPort == 53 {
+		// Windows Dnscache (svchost.exe) shared DNS handling when opted in.
+		if strings.EqualFold(pinfo.Name, "svchost.exe") && (match.RuleName == "Default" || match.Action == config.ActionDirect) {
+			if qmeta != nil {
+				if useProxy, rName, pKey, pCfg := decideSystemDNS(cfg, qmeta.QName); useProxy {
+					return udpDecision{
+						Kind: udpActionProxyDNS,
+						Match: config.MatchResult{
+							RuleName: rName,
+							Action:   config.ActionProxy,
+							ProxyKey: pKey,
+							Proxy:    pCfg,
+						},
+					}
+				}
+			}
+			return udpDecision{Kind: udpActionDirect}
+		}
+
+		if match.Action == config.ActionProxy && cfg.ShouldProxyDNSForProxy() && match.Proxy != nil {
+			if qmeta != nil {
+				return udpDecision{Kind: udpActionProxyDNS, Match: match}
+			}
+			// Drop malformed DNS packets from proxied processes rather than leaking them direct.
+			return udpDecision{Kind: udpActionDropSilent, Match: match}
+		}
+		return udpDecision{Kind: udpActionDirect, Match: match}
+	}
+
+	// Branch 2: Non-DNS outbound UDP for proxied processes.
+	if match.Action == config.ActionProxy {
+		if cfg.BypassPrivateIPs && IsPrivateOrSpecial(uinfo.DstIP) {
+			return udpDecision{Kind: udpActionDirect, Match: match}
+		}
+		if uinfo.DstPort == 443 && (cfg.ShouldBlockQUICForProxy() || cfg.ShouldBlockUDPForProxy()) {
+			return udpDecision{
+				Kind:        udpActionBlock,
+				Match:       match,
+				ProtoTag:    "QUIC/UDP",
+				BlockReason: "QUIC/UDP dropped -> TCP fallback",
+			}
+		}
+		if uinfo.DstPort != 443 && cfg.ShouldBlockUDPForProxy() {
+			return udpDecision{
+				Kind:        udpActionBlock,
+				Match:       match,
+				ProtoTag:    "UDP/WebRTC",
+				BlockReason: "UDP dropped -> anti-WebRTC leak",
+			}
+		}
+	}
+
+	return udpDecision{Kind: udpActionDirect, Match: match}
+}
+
+type tcpDecision struct {
+	Action      config.Action
+	Match       config.MatchResult
+	IsSystemDNS bool
+}
+
+// decideTCP evaluates a new outbound TCP SYN packet cleanly for both engine runtime and unit tests.
+func decideTCP(
+	cfg *config.Config,
+	info PacketInfo,
+	ownerFound bool,
+	pid uint32,
+	isSelfOrLocalProxy bool,
+	pinfo proc.Info,
+) tcpDecision {
+	if !ownerFound {
+		if cfg.EffectiveUnresolvedOwnerPolicy() == config.UnresolvedOwnerBlock {
+			if cfg.BypassPrivateIPs && IsPrivateOrSpecial(info.DstIP) {
+				return tcpDecision{Action: config.ActionDirect}
+			}
+			return tcpDecision{
+				Action: config.ActionBlock,
+				Match:  config.MatchResult{RuleName: "UnresolvedOwner", Action: config.ActionBlock},
+			}
+		}
+		return tcpDecision{Action: config.ActionDirect}
+	}
+
+	if isSelfOrLocalProxy {
+		return tcpDecision{Action: config.ActionDirect}
+	}
+
+	match := cfg.Match(pinfo.Name, pinfo.Path, info.DstPort)
+	if isKernelSystemDefaultBypass(pid, match) {
+		match = config.MatchResult{RuleName: "SystemKernelGuard", Action: config.ActionDirect}
+	}
+
+	// Explicit ActionBlock always wins (even on private/non-loopback targets).
+	if match.Action == config.ActionBlock {
+		return tcpDecision{Action: config.ActionBlock, Match: match}
+	}
+
+	// Windows Dnscache (svchost.exe) TCP:53 fallback queries when system_dns_mode != off:
+	// redirect to local TCP:53 dispatcher which inspects EVERY DNS query individually via decideSystemDNS
+	// so private/direct domains stay local and external domains go over proxy.
+	if info.DstPort == 53 && strings.EqualFold(pinfo.Name, "svchost.exe") &&
+		(match.RuleName == "Default" || match.Action == config.ActionDirect) {
+		if cfg.EffectiveSystemDNSMode() != config.SystemDNSOff {
+			if pKey, pCfg := cfg.ResolveSystemDNSProxy(); pCfg != nil {
+				return tcpDecision{
+					Action:      config.ActionProxy,
+					IsSystemDNS: true,
+					Match: config.MatchResult{
+						RuleName: "SystemDNS(" + cfg.EffectiveSystemDNSMode() + ")",
+						Action:   config.ActionProxy,
+						ProxyKey: pKey,
+						Proxy:    pCfg,
+					},
+				}
+			}
+		}
+		return tcpDecision{Action: config.ActionDirect, Match: match}
+	}
+
+	if match.Action == config.ActionProxy {
+		dnsInterceptEnabled := info.DstPort == 53 && cfg.ShouldProxyDNSForProxy()
+		if cfg.BypassPrivateIPs && IsPrivateOrSpecial(info.DstIP) && !dnsInterceptEnabled {
+			return tcpDecision{Action: config.ActionDirect, Match: match}
+		}
+		if match.Proxy == nil {
+			return tcpDecision{Action: config.ActionDirect, Match: match}
+		}
+		return tcpDecision{Action: config.ActionProxy, Match: match}
+	}
+
+	return tcpDecision{Action: config.ActionDirect, Match: match}
+}
+
+func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo, addr *windivert.Address) {
+	// Fast path: LAN control / broadcast / multicast / link-local.
 	if IsLocalControlUDPPort(uinfo.DstPort) ||
 		uinfo.DstIP.IsMulticast() ||
 		uinfo.DstIP.IsLinkLocalUnicast() ||
@@ -517,141 +1078,44 @@ func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo,
 	}
 
 	cfg := e.currentConfig()
-
-	// Branch 1: Outbound UDP:53 (DNS) -> intercept for proxied processes (and Windows Dnscache svchost.exe
-	// according to system_dns_mode) and resolve remotely via upstream proxy TCP tunnel to eliminate DNS leaks.
-	if uinfo.DstPort == 53 {
-		pid, found := e.lookupPID(ipProtoUDP, uinfo.IsIPv6, uinfo.SrcIP, uinfo.SrcPort)
-		if !found || pid == e.selfPID || e.isLocalProxyPID(pid) {
-			if !found {
-				e.warnUnresolvedOwner("UDP/DNS", uinfo.DstIP, uinfo.DstPort, 0, false)
-			}
-			e.sendNetPacket(pkt, addr)
-			return
-		}
-		pinfo := e.resolver.Lookup(pid)
-		if pinfo.Name == "" {
-			e.warnUnresolvedOwner("UDP/DNS", uinfo.DstIP, uinfo.DstPort, pid, true)
-		}
-		match := cfg.Match(pinfo.Name, pinfo.Path, uinfo.DstPort)
-		if isKernelSystemDefaultBypass(pid, match) {
-			e.sendNetPacket(pkt, addr)
-			return
-		}
-
-		// Windows Dnscache (svchost.exe) special handling: governed by system_dns_mode
-		// unless the user explicitly configured a dedicated non-Default rule for svchost.exe.
-		if strings.EqualFold(pinfo.Name, "svchost.exe") && (match.RuleName == "Default" || match.Action == config.ActionDirect) {
-			sysMode := cfg.EffectiveSystemDNSMode()
-			if sysMode == config.SystemDNSOff {
-				e.sendNetPacket(pkt, addr)
-				return
-			}
-			if uinfo.PayloadLen >= 12 && uinfo.PayloadOff+uinfo.PayloadLen <= len(pkt) {
-				rawPayload := pkt[uinfo.PayloadOff : uinfo.PayloadOff+uinfo.PayloadLen]
-				if meta, ok := ParseDNSQueryMeta(rawPayload); ok {
-					if sysMode == config.SystemDNSSplit && cfg.ShouldDirectSystemDNS(meta.QName) {
-						e.sendNetPacket(pkt, addr)
-						return
-					}
-					if pKey, pCfg := cfg.ResolveSystemDNSProxy(); pCfg != nil {
-						queryCopy := make([]byte, len(rawPayload))
-						copy(queryCopy, rawPayload)
-						addrCopy := *addr
-						sysMatch := config.MatchResult{
-							RuleName: "SystemDNS(" + sysMode + ")",
-							Action:   config.ActionProxy,
-							ProxyKey: pKey,
-							Proxy:    pCfg,
-						}
-						e.spawnProxyDNS(ctx, cfg, uinfo, queryCopy, meta, addrCopy, pid, pinfo, sysMatch)
-						return
-					}
-				}
-			}
-			e.sendNetPacket(pkt, addr)
-			return
-		}
-
-		switch match.Action {
-		case config.ActionBlock:
-			if e.shouldLogUDPDrop(pid, uinfo.DstIP, uinfo.DstPort) {
-				if e.store != nil {
-					e.store.RecordEvent(telemetry.ConnRecord{
-						PID:        pid,
-						ProcName:   pinfo.Name,
-						ProcPath:   pinfo.Path,
-						TargetHost: uinfo.DstIP.String(),
-						TargetIP:   uinfo.DstIP.String(),
-						TargetPort: uinfo.DstPort,
-						Protocol:   "DNS/UDP",
-						RuleName:   match.RuleName,
-						Action:     "block",
-					})
-				}
-				log.Printf("[BLOCK]  %-22s (PID %-5d) -> %s:%d [DNS/UDP blocked] [%s]",
-					pinfo.Name, pid, uinfo.DstIP.String(), uinfo.DstPort, match.RuleName)
-			}
-			return
-
-		case config.ActionProxy:
-			if cfg.ShouldProxyDNSForProxy() && match.Proxy != nil {
-				if uinfo.PayloadLen >= 12 && uinfo.PayloadOff+uinfo.PayloadLen <= len(pkt) {
-					queryCopy := make([]byte, uinfo.PayloadLen)
-					copy(queryCopy, pkt[uinfo.PayloadOff:uinfo.PayloadOff+uinfo.PayloadLen])
-					if meta, ok := ParseDNSQueryMeta(queryCopy); ok {
-						addrCopy := *addr
-						e.spawnProxyDNS(ctx, cfg, uinfo, queryCopy, meta, addrCopy, pid, pinfo, match)
-						return
-					}
-				}
-				// Drop malformed/unhandled DNS packets from proxied processes rather than leaking them directly.
-				return
-			}
-		}
-
-		// Direct processes (or proxy_dns_for_proxy disabled) pass through untouched.
-		e.sendNetPacket(pkt, addr)
-		return
-	}
-
-	// Branch 2: Non-DNS outbound UDP (QUIC:443, WebRTC STUN/TURN, etc.).
-	wantBlock := (uinfo.DstPort == 443 && (cfg.ShouldBlockQUICForProxy() || cfg.ShouldBlockUDPForProxy())) ||
-		(uinfo.DstPort != 443 && cfg.ShouldBlockUDPForProxy())
-	if !wantBlock {
-		e.sendNetPacket(pkt, addr)
-		return
-	}
-	if cfg.BypassPrivateIPs && IsPrivateOrSpecial(uinfo.DstIP) {
-		e.sendNetPacket(pkt, addr)
-		return
-	}
-
 	pid, found := e.lookupPID(ipProtoUDP, uinfo.IsIPv6, uinfo.SrcIP, uinfo.SrcPort)
-	if !found || pid == e.selfPID || e.isLocalProxyPID(pid) {
-		if !found {
-			e.warnUnresolvedOwner("UDP", uinfo.DstIP, uinfo.DstPort, 0, false)
+	var pinfo proc.Info
+	isSelfOrProxy := false
+	if !found {
+		label := "UDP"
+		if uinfo.DstPort == 53 {
+			label = "UDP/DNS"
 		}
-		e.sendNetPacket(pkt, addr)
-		return
+		e.warnUnresolvedOwner(label, uinfo.DstIP, uinfo.DstPort, 0, false, cfg.EffectiveUnresolvedOwnerPolicy())
+	} else {
+		isSelfOrProxy = pid == e.selfPID || e.isLocalProxyPID(pid)
+		if !isSelfOrProxy {
+			pinfo = e.resolver.Lookup(pid)
+			if pinfo.Name == "" {
+				e.warnUnresolvedOwner("UDP", uinfo.DstIP, uinfo.DstPort, pid, true, cfg.EffectiveUnresolvedOwnerPolicy())
+			}
+		}
 	}
 
-	pinfo := e.resolver.Lookup(pid)
-	if pinfo.Name == "" {
-		e.warnUnresolvedOwner("UDP", uinfo.DstIP, uinfo.DstPort, pid, true)
+	var qmetaPtr *DNSQueryMeta
+	var rawDNS []byte
+	if uinfo.DstPort == 53 && uinfo.PayloadLen >= 12 && uinfo.PayloadOff+uinfo.PayloadLen <= len(pkt) {
+		rawDNS = pkt[uinfo.PayloadOff : uinfo.PayloadOff+uinfo.PayloadLen]
+		if meta, ok := ParseDNSQueryMeta(rawDNS); ok {
+			qmetaPtr = &meta
+		}
 	}
-	match := cfg.Match(pinfo.Name, pinfo.Path, uinfo.DstPort)
-	if isKernelSystemDefaultBypass(pid, match) {
+
+	dec := decideUDP(cfg, uinfo, found, pid, isSelfOrProxy, pinfo, qmetaPtr)
+	switch dec.Kind {
+	case udpActionDirect:
 		e.sendNetPacket(pkt, addr)
 		return
-	}
-	if match.Action == config.ActionProxy || match.Action == config.ActionBlock {
-		protoTag := "UDP/WebRTC"
-		reason := "UDP dropped -> anti-WebRTC leak"
-		if uinfo.DstPort == 443 {
-			protoTag = "QUIC/UDP"
-			reason = "QUIC/UDP dropped -> TCP fallback"
-		}
+
+	case udpActionDropSilent:
+		return
+
+	case udpActionBlock:
 		if e.shouldLogUDPDrop(pid, uinfo.DstIP, uinfo.DstPort) {
 			if e.store != nil {
 				e.store.RecordEvent(telemetry.ConnRecord{
@@ -661,19 +1125,23 @@ func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo,
 					TargetHost: uinfo.DstIP.String(),
 					TargetIP:   uinfo.DstIP.String(),
 					TargetPort: uinfo.DstPort,
-					Protocol:   protoTag,
-					RuleName:   match.RuleName,
+					Protocol:   dec.ProtoTag,
+					RuleName:   dec.Match.RuleName,
 					Action:     "block",
 				})
 			}
 			log.Printf("[BLOCK]  %-22s (PID %-5d) -> %s:%d [%s] [%s]",
-				pinfo.Name, pid, uinfo.DstIP.String(), uinfo.DstPort, reason, match.RuleName)
+				pinfo.Name, pid, uinfo.DstIP.String(), uinfo.DstPort, dec.BlockReason, dec.Match.RuleName)
 		}
 		return
-	}
 
-	// Direct processes (e.g., Edge, games) pass through untouched.
-	e.sendNetPacket(pkt, addr)
+	case udpActionProxyDNS:
+		queryCopy := make([]byte, len(rawDNS))
+		copy(queryCopy, rawDNS)
+		addrCopy := *addr
+		e.spawnProxyDNS(ctx, cfg, uinfo, queryCopy, *qmetaPtr, addrCopy, pid, pinfo, dec.Match)
+		return
+	}
 }
 
 func (e *Engine) spawnProxyDNS(
@@ -687,12 +1155,12 @@ func (e *Engine) spawnProxyDNS(
 	pinfo proc.Info,
 	match config.MatchResult,
 ) {
-	// Fast path: serve from bounded in-memory DNS cache (<1ms, zero upstream TCP round-trip).
+	// Fast path: serve from bounded in-memory DNS cache (with decremented remaining TTL).
 	if cachedResp, hit := e.dnsCache.Get(match.ProxyKey, meta.QName, meta.QType, meta.TxID); hit {
 		if replyPkt, err := BuildUDPReplyPacket(uinfo, cachedResp); err == nil {
 			replyAddr := origAddr
 			replyAddr.SetOutbound(false)
-			windivert.CalcChecksums(replyPkt, &replyAddr, 0)
+			e.driver.CalcChecksums(replyPkt, &replyAddr, 0)
 			e.sendNetPacket(replyPkt, &replyAddr)
 			if cfg.LogLevel == "debug" {
 				log.Printf("[DNS]    %-22s (PID %-5d) -> %s (%s) [cache hit] [%s]",
@@ -710,6 +1178,7 @@ func (e *Engine) spawnProxyDNS(
 		return
 	}
 
+	cacheGen := e.dnsCache.Generation()
 	proxyCfg := *match.Proxy
 	useDoH := cfg.IsDoHUpstream()
 	dohURL := cfg.EffectiveDoHURL()
@@ -749,10 +1218,11 @@ func (e *Engine) spawnProxyDNS(
 
 		var (
 			resp []byte
+			age  time.Duration
 			err  error
 		)
 		if useDoH {
-			resp, err = QueryDNSOverDoH(ctx, e.dohPool.ClientFor(proxyCfg), dohURL, query, 5*time.Second)
+			resp, age, err = QueryDNSOverDoHWithMeta(ctx, e.dohPool.ClientFor(proxyCfg), dohURL, query, 5*time.Second)
 		} else {
 			resp, err = QueryDNSOverTCP(ctx, func(dctx context.Context) (net.Conn, error) {
 				c, err := upstream.DialContext(dctx, proxyCfg, dnsHost, dnsPort, 5*time.Second)
@@ -777,7 +1247,7 @@ func (e *Engine) spawnProxyDNS(
 			return
 		}
 
-		e.dnsCache.Put(match.ProxyKey, meta.QName, meta.QType, resp)
+		e.dnsCache.PutWithMeta(cacheGen, match.ProxyKey, meta.QName, meta.QType, resp, age)
 
 		replyPkt, err := BuildUDPReplyPacket(uinfo, resp)
 		if err != nil {
@@ -789,7 +1259,7 @@ func (e *Engine) spawnProxyDNS(
 
 		replyAddr := origAddr
 		replyAddr.SetOutbound(false)
-		windivert.CalcChecksums(replyPkt, &replyAddr, 0)
+		e.driver.CalcChecksums(replyPkt, &replyAddr, 0)
 		e.sendNetPacket(replyPkt, &replyAddr)
 
 		if e.store != nil {
@@ -812,16 +1282,30 @@ func (c *trackedDNSConn) Close() error {
 	return c.Conn.Close()
 }
 
-func (e *Engine) runNetworkLoop(ctx context.Context) {
+func (e *Engine) runNetworkLoop(ctx context.Context, readyCh chan<- struct{}) {
 	defer e.wg.Done()
+	close(readyCh)
+
 	buf := make([]byte, windivert.MTUMax)
 	var addr windivert.Address
+	transient := 0
 
 	for {
 		n, err := e.netHandle.Recv(buf, &addr)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if isTransientWinDivertErr(err) && transient < maxConsecutiveTransientLoopErrs {
+				transient++
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			e.reportFatal(fmt.Errorf("WinDivert NETWORK recv loop failed: %w", err))
 			return
 		}
+		transient = 0
+
 		pkt := buf[:n]
 		info, ok := ParseTCPPacket(pkt)
 		if !ok {
@@ -833,113 +1317,82 @@ func (e *Engine) runNetworkLoop(ctx context.Context) {
 			continue
 		}
 
-		// Case 1: Return path from our local redirect listener -> reflect back to client.
+		isFinOrRst := info.TCPFlags&(TCPFlagRST|TCPFlagFIN) != 0
+
+		// Case 1: Return path from our local redirect listener -> verify OrigDstIP and reflect back to client.
 		if info.SrcPort == e.redirectPort {
-			key := NATKey{ClientIP: info.SrcIP, ClientPort: info.DstPort}
-			if entry, exists := e.nat.Get(key); exists {
-				ReflectReverse(pkt, info, entry.OrigDstPort)
+			if snap, exists := e.nat.LookupReverse(info.SrcIP, info.DstPort, info.DstIP, isFinOrRst); exists {
+				ReflectReverse(pkt, info, snap.OrigDstPort)
 				addr.SetOutbound(false)
-				windivert.CalcChecksums(pkt, &addr, 0)
-				e.nat.Touch(key)
-				if info.TCPFlags&(TCPFlagRST|TCPFlagFIN) != 0 {
-					e.nat.MarkClosed(key)
-				}
+				e.driver.CalcChecksums(pkt, &addr, 0)
 			}
 			e.sendNetPacket(pkt, &addr)
 			continue
 		}
 
-		// Case 2: Already-tracked client outbound stream -> reflect to local redirect listener.
+		// Case 2: Already-tracked client outbound stream -> lock-safe state check and reflect.
 		isPureSYN := (info.TCPFlags&TCPFlagSYN) != 0 && (info.TCPFlags&TCPFlagACK) == 0
-		key := NATKey{ClientIP: info.SrcIP, ClientPort: info.SrcPort}
-		if entry, exists := e.nat.Get(key); exists {
-			if entry.OrigDstIP == info.DstIP && entry.OrigDstPort == info.DstPort && (!isPureSYN || entry.Active || entry.ClosedAt.IsZero()) {
-				ReflectForward(pkt, info, e.redirectPort)
-				addr.SetOutbound(false)
-				windivert.CalcChecksums(pkt, &addr, 0)
-				e.nat.Touch(key)
-				if info.TCPFlags&(TCPFlagRST|TCPFlagFIN) != 0 {
-					e.nat.MarkClosed(key)
-				}
-				e.sendNetPacket(pkt, &addr)
-				continue
-			}
-			if isPureSYN {
-				e.nat.Delete(key)
-			} else {
-				e.sendNetPacket(pkt, &addr)
-				continue
-			}
+		key := NATKey{ClientIP: info.SrcIP.Unmap(), ClientPort: info.SrcPort}
+		if matched, evictedStale := e.nat.MatchForward(key, info.DstIP, info.DstPort, isPureSYN, isFinOrRst); matched {
+			ReflectForward(pkt, info, e.redirectPort)
+			addr.SetOutbound(false)
+			e.driver.CalcChecksums(pkt, &addr, 0)
+			e.sendNetPacket(pkt, &addr)
+			continue
+		} else if !evictedStale && !isPureSYN {
+			e.sendNetPacket(pkt, &addr)
+			continue
 		}
 
-		// Case 3: New outbound TCP SYN -> check private-IP bypass, process ownership, and rules.
+		// Case 3: New outbound TCP SYN -> check process ownership and rules.
 		if !isPureSYN {
 			e.sendNetPacket(pkt, &addr)
 			continue
 		}
 
+		// Defense in depth: never reflect IPv6 SYN if IPv6 listener is absent.
+		if info.IsIPv6 && e.ln6 == nil {
+			e.sendNetPacket(pkt, &addr)
+			continue
+		}
+
 		cfg := e.currentConfig()
-		// Keep TCP:53 eligible for process matching when proxy_dns_for_proxy or system_dns_mode is active,
-		// so even LAN router DNS servers (e.g. 192.168.1.1:53) are redirected through the proxy.
-		dnsInterceptEnabled := info.DstPort == 53 && (cfg.ShouldProxyDNSForProxy() || cfg.EffectiveSystemDNSMode() != config.SystemDNSOff)
-		if cfg.BypassPrivateIPs && IsPrivateOrSpecial(info.DstIP) && !dnsInterceptEnabled {
-			e.sendNetPacket(pkt, &addr)
-			continue
-		}
-
 		pid, found := e.lookupPID(ipProtoTCP, info.IsIPv6, info.SrcIP, info.SrcPort)
-		if !found || pid == e.selfPID || e.isLocalProxyPID(pid) {
-			if !found {
-				e.warnUnresolvedOwner("TCP", info.DstIP, info.DstPort, 0, false)
-			}
-			e.sendNetPacket(pkt, &addr)
-			continue
-		}
-
-		pinfo := e.resolver.Lookup(pid)
-		if pinfo.Name == "" {
-			e.warnUnresolvedOwner("TCP", info.DstIP, info.DstPort, pid, true)
-		}
-		match := cfg.Match(pinfo.Name, pinfo.Path, info.DstPort)
-		if isKernelSystemDefaultBypass(pid, match) {
-			match = config.MatchResult{RuleName: "SystemKernelGuard", Action: config.ActionDirect}
-		}
-
-		// When system_dns_mode is active, also redirect TCP:53 fallback queries from svchost.exe (Dnscache).
-		if info.DstPort == 53 && strings.EqualFold(pinfo.Name, "svchost.exe") &&
-			(match.RuleName == "Default" || match.Action == config.ActionDirect) {
-			if cfg.EffectiveSystemDNSMode() != config.SystemDNSOff {
-				if pKey, pCfg := cfg.ResolveSystemDNSProxy(); pCfg != nil {
-					match = config.MatchResult{
-						RuleName: "SystemDNS(" + cfg.EffectiveSystemDNSMode() + ")",
-						Action:   config.ActionProxy,
-						ProxyKey: pKey,
-						Proxy:    pCfg,
-					}
+		var pinfo proc.Info
+		isSelfOrProxy := false
+		if !found {
+			e.warnUnresolvedOwner("TCP", info.DstIP, info.DstPort, 0, false, cfg.EffectiveUnresolvedOwnerPolicy())
+		} else {
+			isSelfOrProxy = pid == e.selfPID || e.isLocalProxyPID(pid)
+			if !isSelfOrProxy {
+				pinfo = e.resolver.Lookup(pid)
+				if pinfo.Name == "" {
+					e.warnUnresolvedOwner("TCP", info.DstIP, info.DstPort, pid, true, cfg.EffectiveUnresolvedOwnerPolicy())
 				}
-			} else {
-				match.Action = config.ActionDirect
 			}
 		}
 
-		switch match.Action {
+		dec := decideTCP(cfg, info, found, pid, isSelfOrProxy, pinfo)
+		switch dec.Action {
 		case config.ActionDirect:
-			if e.store != nil {
-				e.store.RecordEvent(telemetry.ConnRecord{
-					PID:        pid,
-					ProcName:   pinfo.Name,
-					ProcPath:   pinfo.Path,
-					TargetHost: info.DstIP.String(),
-					TargetIP:   info.DstIP.String(),
-					TargetPort: info.DstPort,
-					Protocol:   "IP",
-					RuleName:   match.RuleName,
-					Action:     "direct",
-				})
-			}
-			if cfg.LogLevel == "debug" {
-				log.Printf("[DIRECT] %-22s (PID %-5d) -> %s [%s]",
-					pinfo.Name, pid, net.JoinHostPort(info.DstIP.String(), strconv.Itoa(int(info.DstPort))), match.RuleName)
+			if found && !isSelfOrProxy {
+				if e.store != nil {
+					e.store.RecordEvent(telemetry.ConnRecord{
+						PID:        pid,
+						ProcName:   pinfo.Name,
+						ProcPath:   pinfo.Path,
+						TargetHost: info.DstIP.String(),
+						TargetIP:   info.DstIP.String(),
+						TargetPort: info.DstPort,
+						Protocol:   "IP",
+						RuleName:   dec.Match.RuleName,
+						Action:     "direct",
+					})
+				}
+				if cfg.LogLevel == "debug" {
+					log.Printf("[DIRECT] %-22s (PID %-5d) -> %s [%s]",
+						pinfo.Name, pid, net.JoinHostPort(info.DstIP.String(), strconv.Itoa(int(info.DstPort))), dec.Match.RuleName)
+				}
 			}
 			e.sendNetPacket(pkt, &addr)
 
@@ -953,46 +1406,56 @@ func (e *Engine) runNetworkLoop(ctx context.Context) {
 					TargetIP:   info.DstIP.String(),
 					TargetPort: info.DstPort,
 					Protocol:   "IP",
-					RuleName:   match.RuleName,
+					RuleName:   dec.Match.RuleName,
 					Action:     "block",
 				})
 			}
 			log.Printf("[BLOCK]  %-22s (PID %-5d) -> %s [%s]",
-				pinfo.Name, pid, net.JoinHostPort(info.DstIP.String(), strconv.Itoa(int(info.DstPort))), match.RuleName)
+				pinfo.Name, pid, net.JoinHostPort(info.DstIP.String(), strconv.Itoa(int(info.DstPort))), dec.Match.RuleName)
 
 		case config.ActionProxy:
-			if match.Proxy == nil {
+			if dec.Match.Proxy == nil {
 				e.sendNetPacket(pkt, &addr)
 				continue
 			}
-			e.nat.Put(key, &NATEntry{
-				OrigDstIP:   info.DstIP,
+			e.nat.Put(key, NATEntry{
+				OrigDstIP:   info.DstIP.Unmap(),
 				OrigDstPort: info.DstPort,
 				PID:         pid,
 				ProcName:    pinfo.Name,
 				ProcPath:    pinfo.Path,
-				RuleName:    match.RuleName,
-				ProxyKey:    match.ProxyKey,
-				Proxy:       *match.Proxy,
+				RuleName:    dec.Match.RuleName,
+				ProxyKey:    dec.Match.ProxyKey,
+				Proxy:       *dec.Match.Proxy,
+				IsSystemDNS: dec.IsSystemDNS,
 			})
 			ReflectForward(pkt, info, e.redirectPort)
 			addr.SetOutbound(false)
-			windivert.CalcChecksums(pkt, &addr, 0)
+			e.driver.CalcChecksums(pkt, &addr, 0)
 			e.sendNetPacket(pkt, &addr)
 		}
 	}
 }
 
-func (e *Engine) runAcceptLoop(ctx context.Context, ln net.Listener) {
+func (e *Engine) runAcceptLoop(ctx context.Context, ln net.Listener, label string) {
 	defer e.wg.Done()
+	transient := 0
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && transient < maxConsecutiveTransientLoopErrs {
+				transient++
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			e.reportFatal(fmt.Errorf("redirect listener %s accept loop failed: %w", label, err))
 			return
 		}
+		transient = 0
 		e.wg.Add(1)
 		go func(c net.Conn) {
 			defer e.wg.Done()
@@ -1015,16 +1478,20 @@ func (e *Engine) handleRedirectedConn(ctx context.Context, clientConn net.Conn) 
 	if !ok1 || !ok2 {
 		return
 	}
+	// Under streamdump forward reflection:
+	//   localTCP.IP  == original client IP
+	//   remoteTCP.IP == original remote DstIP (aliased)
+	//   remoteTCP.Port == original client SrcPort
 	clientIP := localTCP.AddrPort().Addr().Unmap()
+	origDstIP := remoteTCP.AddrPort().Addr().Unmap()
 	clientPort := remoteTCP.AddrPort().Port()
 	key := NATKey{ClientIP: clientIP, ClientPort: clientPort}
 
-	entry, ok := e.nat.Get(key)
+	entry, ok := e.nat.Claim(key, origDstIP)
 	if !ok {
 		return
 	}
-	e.nat.MarkActive(key)
-	defer e.nat.MarkInactiveClosed(key)
+	defer e.nat.MarkInactiveClosed(key, entry.Gen)
 
 	if tc, ok := clientConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -1038,16 +1505,14 @@ func (e *Engine) handleRedirectedConn(ctx context.Context, clientConn net.Conn) 
 	sniffTag := "IP"
 	streamConn := clientConn
 
-	if entry.OrigDstPort == 53 && (cfg.ShouldProxyDNSForProxy() || cfg.EffectiveSystemDNSMode() != config.SystemDNSOff) {
-		if cfg.IsDoHUpstream() {
-			e.handleTCPDNSToDoH(ctx, cfg, entry, clientConn)
-			return
-		}
-		// Redirect TCP:53 DNS connections directly to the configured remote DNS upstream
-		// without waiting for TLS/HTTP SNI sniffing.
-		targetHost, targetPort = cfg.EffectiveDNSUpstream()
-		sniffTag = "DNS/TCP"
-	} else if cfg.SniffSNI {
+	// Per-query TCP:53 dispatcher ensures mixed local + external queries on a single TCP connection
+	// follow the exact same split/direct/proxy decision as UDP:53 and handles DoH or TCP-over-proxy.
+	if entry.OrigDstPort == 53 && (entry.IsSystemDNS || cfg.ShouldProxyDNSForProxy()) {
+		e.handleTCPDNS(ctx, cfg, entry, clientConn)
+		return
+	}
+
+	if cfg.SniffSNI {
 		var res sniff.Result
 		streamConn, res = sniff.Peek(clientConn, time.Duration(cfg.SniffTimeoutMs)*time.Millisecond)
 		if res.Host != "" {
@@ -1089,7 +1554,7 @@ func (e *Engine) handleRedirectedConn(ctx context.Context, clientConn net.Conn) 
 	}
 	if !e.trackConn(upConn) {
 		if e.store != nil {
-			e.store.EndProxied(connID, nil)
+			e.store.EndProxied(connID, context.Canceled)
 		}
 		return
 	}
@@ -1098,19 +1563,49 @@ func (e *Engine) handleRedirectedConn(ctx context.Context, clientConn net.Conn) 
 		_ = upConn.Close()
 	}()
 
-	e.relayBidirectional(streamConn, upConn, connID)
+	relayErr := e.relayBidirectional(ctx, streamConn, upConn, connID)
 	if e.store != nil {
-		e.store.EndProxied(connID, nil)
+		e.store.EndProxied(connID, relayErr)
 	}
 }
 
-// handleTCPDNSToDoH bridges RFC 1035 TCP:53 framing over DoH (port 443) so even TCP DNS fallbacks
-// bypass upstream proxies that hijack port 53.
-func (e *Engine) handleTCPDNSToDoH(ctx context.Context, cfg *config.Config, entry *NATEntry, clientConn net.Conn) {
-	dohURL := cfg.EffectiveDoHURL()
-	dnsHost, dnsPort := cfg.EffectiveDNSUpstream()
-	client := e.dohPool.ClientFor(entry.Proxy)
+// handleTCPDNS handles RFC 1035 TCP:53 streams query-by-query so every DNS question (including
+// UDP->TCP TC=1 fallbacks and mixed local+external queries on a single svchost.exe TCP stream)
+// executes the exact same routing policy as UDP:53.
+func (e *Engine) handleTCPDNS(ctx context.Context, cfg *config.Config, entry NATEntry, clientConn net.Conn) {
+	directDialer := func(dctx context.Context) (net.Conn, error) {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		c, err := d.DialContext(dctx, "tcp", net.JoinHostPort(entry.OrigDstIP.String(), strconv.Itoa(int(entry.OrigDstPort))))
+		if err != nil {
+			return nil, err
+		}
+		if !e.trackConn(c) {
+			return nil, context.Canceled
+		}
+		return &trackedDNSConn{Conn: c, untrack: func() { e.untrackConn(c) }}, nil
+	}
 
+	e.serveTCPDNSStream(ctx, cfg, entry, clientConn, directDialer, func(dctx context.Context, pCfg config.ProxyConfig, host string, port uint16) (net.Conn, error) {
+		c, err := upstream.DialContext(dctx, pCfg, host, port, 5*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if !e.trackConn(c) {
+			return nil, context.Canceled
+		}
+		return &trackedDNSConn{Conn: c, untrack: func() { e.untrackConn(c) }}, nil
+	}, nil)
+}
+
+func (e *Engine) serveTCPDNSStream(
+	ctx context.Context,
+	cfg *config.Config,
+	entry NATEntry,
+	clientConn net.Conn,
+	dialDirect func(context.Context) (net.Conn, error),
+	dialProxy func(context.Context, config.ProxyConfig, string, uint16) (net.Conn, error),
+	dohClientOverride *http.Client,
+) {
 	for {
 		_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		var lenBuf [2]byte
@@ -1118,7 +1613,7 @@ func (e *Engine) handleTCPDNSToDoH(ctx context.Context, cfg *config.Config, entr
 			return
 		}
 		qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		if qLen < 12 || qLen > 65535 {
+		if qLen < 12 || qLen > maxDNSMessageSize {
 			return
 		}
 		query := make([]byte, qLen)
@@ -1126,14 +1621,116 @@ func (e *Engine) handleTCPDNSToDoH(ctx context.Context, cfg *config.Config, entr
 			return
 		}
 
-		resp, err := QueryDNSOverDoH(ctx, client, dohURL, query, 5*time.Second)
+		curCfg := e.currentConfig()
+		if curCfg == nil {
+			curCfg = cfg
+		}
+		meta, validMeta := ParseDNSQueryMeta(query)
+
+		useProxy := true
+		proxyKey := entry.ProxyKey
+		proxyCfg := entry.Proxy
+		ruleName := entry.RuleName
+		if entry.IsSystemDNS {
+			if validMeta {
+				pOK, rName, pKey, pCfg := decideSystemDNS(curCfg, meta.QName)
+				useProxy = pOK
+				if pOK && pCfg != nil {
+					ruleName = rName
+					proxyKey = pKey
+					proxyCfg = *pCfg
+				}
+			} else {
+				useProxy = false
+			}
+		}
+
+		var (
+			resp []byte
+			err  error
+		)
+
+		if !useProxy {
+			resp, err = QueryDNSOverTCP(ctx, dialDirect, query, 5*time.Second)
+			if err == nil && e.store != nil && validMeta {
+				e.store.RecordEvent(telemetry.ConnRecord{
+					PID:        entry.PID,
+					ProcName:   entry.ProcName,
+					ProcPath:   entry.ProcPath,
+					TargetHost: fmt.Sprintf("%s (%s)", meta.QName, DNSQTypeString(meta.QType)),
+					TargetIP:   entry.OrigDstIP.String(),
+					TargetPort: entry.OrigDstPort,
+					Protocol:   "DNS/TCP",
+					RuleName:   "SystemDNS(direct)",
+					Action:     "direct",
+				})
+			}
+		} else {
+			var hit bool
+			if validMeta {
+				resp, hit = e.dnsCache.Get(proxyKey, meta.QName, meta.QType, meta.TxID)
+			}
+			if !hit {
+				cacheGen := e.dnsCache.Generation()
+				useDoH := curCfg.IsDoHUpstream()
+				dohURL := curCfg.EffectiveDoHURL()
+				dnsHost, dnsPort := curCfg.EffectiveDNSUpstream()
+
+				var connID uint64
+				if e.store != nil && validMeta {
+					proto := "DNS/TCP"
+					if useDoH {
+						proto = "DNS/DoH"
+					}
+					connID = e.store.StartProxied(telemetry.ConnRecord{
+						PID:        entry.PID,
+						ProcName:   entry.ProcName,
+						ProcPath:   entry.ProcPath,
+						TargetHost: fmt.Sprintf("%s (%s)", meta.QName, DNSQTypeString(meta.QType)),
+						TargetIP:   dnsHost,
+						TargetPort: dnsPort,
+						Protocol:   proto,
+						RuleName:   ruleName,
+						ProxyKey:   proxyKey,
+						ProxyAddr:  proxyCfg.Address,
+					})
+				}
+
+				var age time.Duration
+				if useDoH {
+					hc := dohClientOverride
+					if hc == nil {
+						hc = e.dohPool.ClientFor(proxyCfg)
+					}
+					resp, age, err = QueryDNSOverDoHWithMeta(ctx, hc, dohURL, query, 5*time.Second)
+				} else {
+					resp, err = QueryDNSOverTCP(ctx, func(dctx context.Context) (net.Conn, error) {
+						return dialProxy(dctx, proxyCfg, dnsHost, dnsPort)
+					}, query, 5*time.Second)
+				}
+				if err == nil && validMeta {
+					e.dnsCache.PutWithMeta(cacheGen, proxyKey, meta.QName, meta.QType, resp, age)
+				}
+				if e.store != nil && connID != 0 {
+					if err == nil {
+						e.store.AddBytes(connID, int64(len(query)), int64(len(resp)))
+					}
+					e.store.EndProxied(connID, err)
+				}
+			}
+		}
+
 		if err != nil {
 			if ctx.Err() == nil {
-				log.Printf("[ERROR]  %-22s (PID %-5d) -> TCP-DNS via DoH (%s) failed: %v",
-					entry.ProcName, entry.PID, net.JoinHostPort(dnsHost, strconv.Itoa(int(dnsPort))), err)
+				log.Printf("[ERROR]  %-22s (PID %-5d) -> TCP-DNS failed: %v", entry.ProcName, entry.PID, err)
 			}
 			return
 		}
+		if len(resp) < 12 || len(resp) > maxDNSMessageSize {
+			log.Printf("[ERROR]  %-22s (PID %-5d) -> TCP-DNS response length out of bounds (%d bytes)", entry.ProcName, entry.PID, len(resp))
+			return
+		}
+
 		out := make([]byte, 2+len(resp))
 		binary.BigEndian.PutUint16(out[0:2], uint16(len(resp)))
 		copy(out[2:], resp)
@@ -1157,15 +1754,18 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (e *Engine) relayBidirectional(client, up net.Conn, connID uint64) {
-	e.relayBidirectionalWithTimeouts(client, up, connID, defaultRelayHalfCloseTimeout, defaultRelayIdleTimeout)
+func (e *Engine) relayBidirectional(ctx context.Context, client, up net.Conn, connID uint64) error {
+	return e.relayBidirectionalWithTimeouts(ctx, client, up, connID, defaultRelayHalfCloseTimeout, defaultRelayIdleTimeout)
 }
 
-func (e *Engine) relayBidirectionalWithTimeouts(client, up net.Conn, connID uint64, halfCloseTimeout, idleTimeout time.Duration) {
+func (e *Engine) relayBidirectionalWithTimeouts(ctx context.Context, client, up net.Conn, connID uint64, halfCloseTimeout, idleTimeout time.Duration) error {
 	var (
 		wg           sync.WaitGroup
 		lastActivity atomic.Int64
 		halfClosed   atomic.Bool
+		timedOut     atomic.Bool
+		errMu        sync.Mutex
+		firstIOErr   error
 	)
 	lastActivity.Store(time.Now().UnixNano())
 
@@ -1194,6 +1794,7 @@ func (e *Engine) relayBidirectionalWithTimeouts(client, up net.Conn, connID uint
 						limit = halfCloseTimeout
 					}
 					if limit > 0 && now.Sub(time.Unix(0, lastActivity.Load())) >= limit {
+						timedOut.Store(true)
 						_ = client.SetDeadline(now)
 						_ = up.SetDeadline(now)
 						return
@@ -1222,6 +1823,11 @@ func (e *Engine) relayBidirectionalWithTimeouts(client, up net.Conn, connID uint
 		}
 		_, err := io.Copy(w, src)
 		if err != nil {
+			errMu.Lock()
+			if firstIOErr == nil && !timedOut.Load() {
+				firstIOErr = err
+			}
+			errMu.Unlock()
 			// Non-EOF error (RST / broken pipe / deadline): unblock the peer direction immediately.
 			now := time.Now()
 			_ = dst.SetDeadline(now)
@@ -1239,6 +1845,18 @@ func (e *Engine) relayBidirectionalWithTimeouts(client, up net.Conn, connID uint
 	go copyDir(client, up, false)
 	wg.Wait()
 	close(doneCh)
+
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if timedOut.Load() {
+		if halfClosed.Load() {
+			// Half-closed connection where peer never sent FIN: clean idle expiry.
+			return nil
+		}
+		return errRelayTimeout
+	}
+	return firstIOErr
 }
 
 func (e *Engine) runSweeper(ctx context.Context) {
@@ -1260,7 +1878,7 @@ func (e *Engine) runSweeper(ctx context.Context) {
 			e.nat.Sweep(now, 30*time.Second, 60*time.Second)
 			e.sockMu.Lock()
 			for k, v := range e.sockCache {
-				if now.Sub(v.Timestamp) > 3*time.Minute {
+				if now.Sub(v.Timestamp) > sockCacheSweepTTL {
 					delete(e.sockCache, k)
 				}
 			}

@@ -1,14 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Search, Trash2 } from 'lucide-react';
 import type { LogEntry } from '../types';
+import { formatBytes } from '../api';
 
 interface Props {
   logs: LogEntry[];
+  diskLogSizeBytes: number;
   onClearLogs: () => void;
+  onClearDiskLogs: () => void;
   onToast: (msg: string) => void;
 }
 
-export const LogsView: React.FC<Props> = ({ logs, onClearLogs, onToast }) => {
+export const LogsView: React.FC<Props> = ({
+  logs,
+  diskLogSizeBytes,
+  onClearLogs,
+  onClearDiskLogs,
+  onToast,
+}) => {
   const [levelFilter, setLevelFilter] = useState<string>('ALL');
   const [query, setQuery] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
@@ -42,7 +51,7 @@ export const LogsView: React.FC<Props> = ({ logs, onClearLogs, onToast }) => {
   return (
     <div className="view-container">
       <div className="view-header">
-        <h1 className="view-title">实时日志</h1>
+        <h1 className="view-title">实时日志（内存环缓冲 · 默认不写盘访问目标）</h1>
         <div className="header-controls">
           <div className="search-wrap">
             <Search size={14} />
@@ -77,9 +86,18 @@ export const LogsView: React.FC<Props> = ({ logs, onClearLogs, onToast }) => {
             <Copy size={14} />
             复制
           </button>
-          <button type="button" className="btn" onClick={onClearLogs}>
+          <button type="button" className="btn" onClick={onClearLogs} title="仅清空当前界面的内存日志显示">
             <Trash2 size={14} />
-            清空
+            清空面板
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={onClearDiskLogs}
+            title="删除磁盘上的持久化日志文件与轮换备份"
+          >
+            <Trash2 size={14} />
+            删除磁盘日志 ({formatBytes(diskLogSizeBytes)})
           </button>
         </div>
       </div>

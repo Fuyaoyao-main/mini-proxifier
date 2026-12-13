@@ -4,14 +4,13 @@ import (
 	"encoding/binary"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	dnsCacheMaxEntries = 2048
-	dnsCacheMinTTL     = 5 * time.Second
-	dnsCacheMaxTTL     = 60 * time.Second
-	dnsCacheNXTTL      = 15 * time.Second
+	dnsCacheMaxTTL     = 300 * time.Second
 )
 
 type dnsCacheKey struct {
@@ -21,21 +20,36 @@ type dnsCacheKey struct {
 }
 
 type dnsCacheEntry struct {
-	payload   []byte
-	expiresAt time.Time
+	payload    []byte
+	storedAt   time.Time
+	expiresAt  time.Time
+	ageSeconds uint32
 }
 
-// DNSCache is a bounded, concurrency-safe in-memory cache for proxied DNS responses.
-// It eliminates repeated upstream TCP round-trips when system Dnscache (svchost.exe) is intercepted.
+// DNSCache is a bounded, concurrency-safe, RFC-compliant in-memory cache for proxied DNS responses.
+// It honors zero-TTL records (never caching them), decrements remaining RR TTLs on every cache hit,
+// accounts for DoH Age headers, computes negative TTL from SOA (RFC 2308 §5), and tags writes with
+// a generation counter so in-flight queries from before a config reload cannot pollute post-reload cache.
 type DNSCache struct {
+	gen     atomic.Uint64
 	mu      sync.RWMutex
 	entries map[dnsCacheKey]dnsCacheEntry
 }
 
 func NewDNSCache() *DNSCache {
-	return &DNSCache{
+	c := &DNSCache{
 		entries: make(map[dnsCacheKey]dnsCacheEntry, 256),
 	}
+	c.gen.Store(1)
+	return c
+}
+
+// Generation returns the current cache epoch; increments on every Clear().
+func (c *DNSCache) Generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.gen.Load()
 }
 
 func (c *DNSCache) Get(proxyKey, qname string, qtype, txID uint16) ([]byte, bool) {
@@ -51,19 +65,53 @@ func (c *DNSCache) Get(proxyKey, qname string, qtype, txID uint16) ([]byte, bool
 	c.mu.RLock()
 	ent, ok := c.entries[key]
 	c.mu.RUnlock()
-	if !ok || now.After(ent.expiresAt) || len(ent.payload) < 12 {
+	if !ok || !now.Before(ent.expiresAt) || len(ent.payload) < 12 {
 		return nil, false
 	}
+
+	elapsed := now.Sub(ent.storedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	elapsedSec := uint32(elapsed/time.Second) + ent.ageSeconds
+
 	out := make([]byte, len(ent.payload))
 	copy(out, ent.payload)
+	if !decrementDNSTTLs(out, elapsedSec) {
+		return nil, false
+	}
 	binary.BigEndian.PutUint16(out[0:2], txID)
 	return out, true
 }
 
 func (c *DNSCache) Put(proxyKey, qname string, qtype uint16, resp []byte) {
+	c.PutWithMeta(c.Generation(), proxyKey, qname, qtype, resp, 0)
+}
+
+func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype uint16, resp []byte, age time.Duration) {
 	if c == nil || qname == "" || len(resp) < 12 {
 		return
 	}
+	if expectedGen != 0 && c.gen.Load() != expectedGen {
+		return
+	}
+	if err := ValidateDNSResponse(nil, resp); err != nil {
+		return
+	}
+	// Only cache single-question IN-class queries to avoid unsafe reuse across exotic queries.
+	qdCount := binary.BigEndian.Uint16(resp[4:6])
+	if qdCount != 1 {
+		return
+	}
+	_, qEnd, ok := parseDNSName(resp, 12)
+	if !ok || qEnd+4 > len(resp) {
+		return
+	}
+	qClass := binary.BigEndian.Uint16(resp[qEnd+2 : qEnd+4])
+	if qClass != 1 { // IN
+		return
+	}
+
 	// Only cache NOERROR (0) and NXDOMAIN (3); never cache SERVFAIL/REFUSED/FORMERR.
 	rcode := resp[3] & 0x0F
 	if rcode != 0 && rcode != 3 {
@@ -74,17 +122,23 @@ func (c *DNSCache) Put(proxyKey, qname string, qtype uint16, resp []byte) {
 		return
 	}
 
-	ttl := extractMinDNSTTL(resp)
-	if rcode == 3 {
-		if ttl == 0 || ttl > dnsCacheNXTTL {
-			ttl = dnsCacheNXTTL
-		}
+	rawTTL, cacheable := computeCacheableDNSTTL(resp, rcode)
+	if !cacheable || rawTTL <= 0 {
+		return
 	}
-	if ttl < dnsCacheMinTTL {
-		ttl = dnsCacheMinTTL
+
+	if age < 0 {
+		age = 0
 	}
-	if ttl > dnsCacheMaxTTL {
-		ttl = dnsCacheMaxTTL
+	if rawTTL <= age {
+		return
+	}
+	effectiveTTL := rawTTL - age
+	if effectiveTTL > dnsCacheMaxTTL {
+		effectiveTTL = dnsCacheMaxTTL
+	}
+	if effectiveTTL < time.Second {
+		return
 	}
 
 	cp := make([]byte, len(resp))
@@ -95,16 +149,20 @@ func (c *DNSCache) Put(proxyKey, qname string, qtype uint16, resp []byte) {
 		QType:    qtype,
 	}
 	now := time.Now()
+	ageSec := uint32(age / time.Second)
 
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if expectedGen != 0 && c.gen.Load() != expectedGen {
+		return
+	}
 	if len(c.entries) >= dnsCacheMaxEntries {
 		for k, v := range c.entries {
-			if now.After(v.expiresAt) {
+			if !now.Before(v.expiresAt) {
 				delete(c.entries, k)
 			}
 		}
 		if len(c.entries) >= dnsCacheMaxEntries {
-			// Evict arbitrary excess entries to keep bounded memory.
 			removed := 0
 			for k := range c.entries {
 				delete(c.entries, k)
@@ -116,10 +174,11 @@ func (c *DNSCache) Put(proxyKey, qname string, qtype uint16, resp []byte) {
 		}
 	}
 	c.entries[key] = dnsCacheEntry{
-		payload:   cp,
-		expiresAt: now.Add(ttl),
+		payload:    cp,
+		storedAt:   now,
+		expiresAt:  now.Add(effectiveTTL),
+		ageSeconds: ageSec,
 	}
-	c.mu.Unlock()
 }
 
 func (c *DNSCache) Clear() {
@@ -127,6 +186,7 @@ func (c *DNSCache) Clear() {
 		return
 	}
 	c.mu.Lock()
+	c.gen.Add(1)
 	clear(c.entries)
 	c.mu.Unlock()
 }
@@ -137,17 +197,20 @@ func (c *DNSCache) Sweep(now time.Time) {
 	}
 	c.mu.Lock()
 	for k, v := range c.entries {
-		if now.After(v.expiresAt) {
+		if !now.Before(v.expiresAt) {
 			delete(c.entries, k)
 		}
 	}
 	c.mu.Unlock()
 }
 
-// extractMinDNSTTL parses Answer and Authority RR TTLs from a DNS response packet.
-func extractMinDNSTTL(msg []byte) time.Duration {
+// computeCacheableDNSTTL computes the RFC-compliant cache duration:
+//   - Positive answer (NOERROR with ANCOUNT > 0): minimum TTL across Answer RRs (0 => do not cache).
+//   - Negative answer (NXDOMAIN or NODATA with ANCOUNT == 0): min(SOA RR TTL, SOA MINIMUM) per RFC 2308 §5;
+//     if no SOA record is present or TTL is 0, returns cacheable=false.
+func computeCacheableDNSTTL(msg []byte, rcode byte) (time.Duration, bool) {
 	if len(msg) < 12 {
-		return 0
+		return 0, false
 	}
 	qd := int(binary.BigEndian.Uint16(msg[4:6]))
 	an := int(binary.BigEndian.Uint16(msg[6:8]))
@@ -157,36 +220,142 @@ func extractMinDNSTTL(msg []byte) time.Duration {
 	for i := 0; i < qd; i++ {
 		_, nextOff, ok := parseDNSName(msg, off)
 		if !ok || nextOff+4 > len(msg) {
-			return 0
+			return 0, false
 		}
 		off = nextOff + 4
 	}
 
-	var minTTL uint32
-	found := false
-	rrCount := an + ns
-	for i := 0; i < rrCount; i++ {
+	isNegative := rcode == 3 || (rcode == 0 && an == 0)
+
+	var minAnswerTTL uint32
+	foundAnswer := false
+	for i := 0; i < an; i++ {
 		_, nextOff, ok := parseDNSName(msg, off)
 		if !ok || nextOff+10 > len(msg) {
-			break
+			return 0, false
 		}
 		rrType := binary.BigEndian.Uint16(msg[nextOff : nextOff+2])
 		ttl := binary.BigEndian.Uint32(msg[nextOff+4 : nextOff+8])
 		rdLen := int(binary.BigEndian.Uint16(msg[nextOff+8 : nextOff+10]))
 		off = nextOff + 10 + rdLen
 		if off > len(msg) {
-			break
+			return 0, false
 		}
 		if rrType == 41 { // OPT pseudo-RR
 			continue
 		}
-		if !found || ttl < minTTL {
-			minTTL = ttl
-			found = true
+		if !foundAnswer || ttl < minAnswerTTL {
+			minAnswerTTL = ttl
+			foundAnswer = true
 		}
 	}
-	if !found {
-		return 0
+
+	if !isNegative {
+		if !foundAnswer || minAnswerTTL == 0 {
+			return 0, false
+		}
+		return time.Duration(minAnswerTTL) * time.Second, true
 	}
-	return time.Duration(minTTL) * time.Second
+
+	// Negative caching (RFC 2308 §5): require a valid SOA record in Authority section.
+	var negTTL uint32
+	foundSOA := false
+	for i := 0; i < ns; i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+10 > len(msg) {
+			return 0, false
+		}
+		rrType := binary.BigEndian.Uint16(msg[nextOff : nextOff+2])
+		ttl := binary.BigEndian.Uint32(msg[nextOff+4 : nextOff+8])
+		rdLen := int(binary.BigEndian.Uint16(msg[nextOff+8 : nextOff+10]))
+		rdataOff := nextOff + 10
+		off = rdataOff + rdLen
+		if off > len(msg) {
+			return 0, false
+		}
+		if rrType == 6 { // SOA
+			soaMin, ok := parseSOAMinimum(msg, rdataOff, rdLen)
+			if !ok {
+				return 0, false
+			}
+			cand := ttl
+			if soaMin < cand {
+				cand = soaMin
+			}
+			if !foundSOA || cand < negTTL {
+				negTTL = cand
+				foundSOA = true
+			}
+		}
+	}
+	if !foundSOA || negTTL == 0 {
+		return 0, false
+	}
+	return time.Duration(negTTL) * time.Second, true
+}
+
+// parseSOAMinimum extracts the final 32-bit MINIMUM field from an SOA RR's RDATA:
+// MNAME (domain) + RNAME (domain) + SERIAL(4) + REFRESH(4) + RETRY(4) + EXPIRE(4) + MINIMUM(4).
+func parseSOAMinimum(msg []byte, rdataOff, rdLen int) (uint32, bool) {
+	end := rdataOff + rdLen
+	if end > len(msg) {
+		return 0, false
+	}
+	_, next1, ok := parseDNSName(msg, rdataOff)
+	if !ok || next1 >= end {
+		return 0, false
+	}
+	_, next2, ok := parseDNSName(msg, next1)
+	if !ok || next2+20 > end {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(msg[next2+16 : next2+20]), true
+}
+
+// decrementDNSTTLs subtracts elapsedSec from every non-OPT RR's TTL in msg in place.
+// Returns false if any Answer or Authority RR has expired (TTL <= elapsedSec).
+func decrementDNSTTLs(msg []byte, elapsedSec uint32) bool {
+	if len(msg) < 12 {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(msg[4:6]))
+	an := int(binary.BigEndian.Uint16(msg[6:8]))
+	ns := int(binary.BigEndian.Uint16(msg[8:10]))
+	ar := int(binary.BigEndian.Uint16(msg[10:12]))
+
+	off := 12
+	for i := 0; i < qd; i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+4 > len(msg) {
+			return false
+		}
+		off = nextOff + 4
+	}
+
+	totalRR := an + ns + ar
+	for i := 0; i < totalRR; i++ {
+		_, nextOff, ok := parseDNSName(msg, off)
+		if !ok || nextOff+10 > len(msg) {
+			return false
+		}
+		rrType := binary.BigEndian.Uint16(msg[nextOff : nextOff+2])
+		ttl := binary.BigEndian.Uint32(msg[nextOff+4 : nextOff+8])
+		rdLen := int(binary.BigEndian.Uint16(msg[nextOff+8 : nextOff+10]))
+		off = nextOff + 10 + rdLen
+		if off > len(msg) {
+			return false
+		}
+		if rrType == 41 { // OPT pseudo-RR uses TTL field for extended RCODE/flags; never modify
+			continue
+		}
+		if elapsedSec >= ttl {
+			if i < an+ns {
+				return false
+			}
+			binary.BigEndian.PutUint32(msg[nextOff+4:nextOff+8], 0)
+			continue
+		}
+		binary.BigEndian.PutUint32(msg[nextOff+4:nextOff+8], ttl-elapsedSec)
+	}
+	return true
 }
