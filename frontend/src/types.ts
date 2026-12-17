@@ -195,6 +195,38 @@ export interface ProxyTestResult {
   checked_at_ms: number;
 }
 
+export type ProxyNodeStatus = 'ok' | 'abnormal' | 'warn' | 'error';
+
+export interface ProxyNodeCheckResult {
+  ok: boolean;
+  node_status: ProxyNodeStatus;
+  summary: string;
+  proxy_type: string;
+  address: string;
+  exit_ip?: string;
+  country?: string;
+  country_code?: string;
+  region?: string;
+  city?: string;
+  asn?: string;
+  org?: string;
+  isp?: string;
+  timezone?: string;
+  ip_source?: string;
+  ip_error?: string;
+  google_checked: boolean;
+  google_status_code?: number;
+  google_final_url?: string;
+  google_redirect_chain?: string[];
+  google_redirected_hk: boolean;
+  google_region_hint?: string;
+  google_latency_ms: number;
+  google_error?: string;
+  total_ms: number;
+  checked_at_ms: number;
+  error?: string;
+}
+
 export interface StreamFrame {
   status: AppStatus;
   connections: ConnRecord[];

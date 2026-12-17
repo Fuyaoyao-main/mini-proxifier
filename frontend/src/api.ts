@@ -5,6 +5,7 @@ import type {
   EmergencyCleanupResponse,
   LogEntry,
   ProxyConfig,
+  ProxyNodeCheckResult,
   ProxyTestResult,
   RunningProcess,
 } from './types';
@@ -152,6 +153,14 @@ export const api = {
         proxy,
         target_host: targetHost,
         target_port: targetPort,
+      }),
+    }),
+  checkProxyNode: (proxy: ProxyConfig, proxyKey?: string) =>
+    request<ProxyNodeCheckResult>('/api/proxies/check-node', {
+      method: 'POST',
+      body: JSON.stringify({
+        proxy_key: proxyKey,
+        proxy,
       }),
     }),
   listProcesses: () => request<RunningProcess[]>('/api/processes'),

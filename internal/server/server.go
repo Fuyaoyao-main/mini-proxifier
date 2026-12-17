@@ -146,6 +146,7 @@ func (s *Server) Start(listenAddr string) (string, error) {
 	apiMux.HandleFunc("/api/engine/start", s.requireAuth(s.handleEngineStart))
 	apiMux.HandleFunc("/api/engine/stop", s.requireAuth(s.handleEngineStop))
 	apiMux.HandleFunc("/api/proxies/test", s.requireAuth(s.handleTestProxy))
+	apiMux.HandleFunc("/api/proxies/check-node", s.requireAuth(s.handleCheckProxyNode))
 	apiMux.HandleFunc("/api/processes", s.requireAuth(s.handleProcesses))
 	apiMux.HandleFunc("/api/connections", s.requireAuth(s.handleConnections))
 	apiMux.HandleFunc("/api/connections/clear", s.requireAuth(s.handleConnectionsClear))

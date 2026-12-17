@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, Pencil, Plus, Trash2, X } from 'lucide-react';
-import type { AppConfig, ProxyConfig, ProxyTestResult } from '../types';
+import { Activity, Globe, Pencil, Plus, Trash2, X } from 'lucide-react';
+import type { AppConfig, ProxyConfig, ProxyNodeCheckResult, ProxyTestResult } from '../types';
 import { api } from '../api';
+import { ProxyNodeInspector, getNodeStatusMeta } from './ProxyNodeInspector';
 
 interface Props {
   config: AppConfig;
@@ -41,6 +42,9 @@ function validateAddressStrict(raw: string): string | null {
 export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) => {
   const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [results, setResults] = useState<Record<string, ProxyTestResult>>({});
+  const [nodeChecking, setNodeChecking] = useState<Record<string, boolean>>({});
+  const [nodeResults, setNodeResults] = useState<Record<string, ProxyNodeCheckResult>>({});
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -54,11 +58,18 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
   const [clearPassword, setClearPassword] = useState(false);
   const [modalTestRes, setModalTestRes] = useState<ProxyTestResult | null>(null);
   const [modalTesting, setModalTesting] = useState(false);
+  const [modalNodeRes, setModalNodeRes] = useState<ProxyNodeCheckResult | null>(null);
+  const [modalNodeChecking, setModalNodeChecking] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const entries = useMemo(
     () => Object.entries(config.proxies || {}).sort(([a], [b]) => a.localeCompare(b)),
     [config.proxies]
+  );
+
+  const anyNodeChecking = useMemo(
+    () => Object.values(nodeChecking).some(Boolean),
+    [nodeChecking]
   );
 
   const runProbe = async (key: string, proxy: ProxyConfig) => {
@@ -77,6 +88,25 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     await Promise.all(entries.map(([k, p]) => runProbe(k, p)));
   };
 
+  const runNodeCheck = async (key: string, proxy: ProxyConfig, autoSelect = false) => {
+    if (autoSelect) {
+      setSelectedKey(key);
+    }
+    setNodeChecking((prev) => ({ ...prev, [key]: true }));
+    try {
+      const res = await api.checkProxyNode(proxy, key);
+      setNodeResults((prev) => ({ ...prev, [key]: res }));
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNodeChecking((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const checkAllNodes = async () => {
+    await Promise.all(entries.map(([k, p]) => runNodeCheck(k, p, false)));
+  };
+
   const openAdd = () => {
     setOrigKey(null);
     setKeyName('');
@@ -87,6 +117,7 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     setHasSavedPassword(false);
     setClearPassword(false);
     setModalTestRes(null);
+    setModalNodeRes(null);
     setModalOpen(true);
   };
 
@@ -100,6 +131,7 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     setHasSavedPassword(Boolean(p.password_set));
     setClearPassword(false);
     setModalTestRes(null);
+    setModalNodeRes(null);
     setModalOpen(true);
   };
 
@@ -149,6 +181,24 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
       onError(err instanceof Error ? err.message : String(err));
     } finally {
       setModalTesting(false);
+    }
+  };
+
+  const handleModalNodeCheck = async () => {
+    const addrErr = validateAddressStrict(address);
+    if (addrErr) {
+      onError(addrErr);
+      return;
+    }
+    setModalNodeChecking(true);
+    setModalNodeRes(null);
+    try {
+      const res = await api.checkProxyNode(buildDraftProxy(), origKey || undefined);
+      setModalNodeRes(res);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModalNodeChecking(false);
     }
   };
 
@@ -212,6 +262,20 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
         },
         `代理服务器「${trimmedKey}」已保存并生效`
       );
+      if (origKey && origKey !== trimmedKey) {
+        setNodeResults((prev) => {
+          if (!prev[origKey]) return prev;
+          const next = { ...prev, [trimmedKey]: prev[origKey] };
+          delete next[origKey];
+          return next;
+        });
+        if (selectedKey === origKey) {
+          setSelectedKey(trimmedKey);
+        }
+      }
+      if (modalNodeRes) {
+        setNodeResults((prev) => ({ ...prev, [trimmedKey]: modalNodeRes }));
+      }
       setModalOpen(false);
     } finally {
       setSaving(false);
@@ -243,6 +307,9 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     const nextProxies = { ...(config.proxies || {}) };
     delete nextProxies[key];
     await onSaveConfig({ ...config, proxies: nextProxies }, `代理服务器「${key}」已删除`);
+    if (selectedKey === key) {
+      setSelectedKey(null);
+    }
   };
 
   const renderProbeStage = (res: ProxyTestResult) => {
@@ -269,11 +336,81 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     );
   };
 
+  const renderNodeCell = (res: ProxyNodeCheckResult) => {
+    const meta = getNodeStatusMeta(res.node_status);
+    const ipText = res.exit_ip
+      ? `${res.exit_ip}${res.country_code ? ` (${res.country_code})` : ''}`
+      : res.ip_error
+        ? 'IP 查询失败'
+        : '';
+    return (
+      <div className="node-status-cell" title={res.summary}>
+        <div className="node-status-row">
+          <span className={meta.badgeClass}>{meta.label}</span>
+          {res.google_latency_ms > 0 && (
+            <span className="node-ip-meta mono">{res.google_latency_ms}ms</span>
+          )}
+        </div>
+        {ipText && <span className="node-ip-meta mono">{ipText}</span>}
+      </div>
+    );
+  };
+
+  const renderModalNodePreview = (res: ProxyNodeCheckResult) => {
+    const meta = getNodeStatusMeta(res.node_status);
+    const loc = [res.country, res.city].filter(Boolean).join(' · ');
+    return (
+      <div className="node-modal-preview">
+        <div className="node-modal-preview-top">
+          <span className={meta.badgeClass}>{meta.label}</span>
+          <span>{res.summary}</span>
+        </div>
+        <div className="node-modal-preview-meta">
+          <span>
+            出口 IP：
+            <strong className="mono">
+              {res.exit_ip || (res.ip_error ? '查询失败' : '—')}
+            </strong>
+            {res.country_code ? ` (${res.country_code})` : ''}
+          </span>
+          {loc && <span>地区：{loc}</span>}
+          {(res.asn || res.org) && (
+            <span>ASN/组织：{[res.asn, res.org].filter(Boolean).join(' ')}</span>
+          )}
+          {res.google_status_code ? (
+            <span className="mono">
+              Google: HTTP {res.google_status_code} · {res.google_latency_ms}ms
+            </span>
+          ) : null}
+        </div>
+        {res.google_final_url && (
+          <div
+            className={`mono${res.google_redirected_hk ? ' node-kv-danger' : ''}`}
+            style={{ fontSize: '0.76rem', wordBreak: 'break-all' }}
+          >
+            最终 URL：{res.google_final_url}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const selectedProxy = selectedKey ? config.proxies?.[selectedKey] : undefined;
+
   return (
     <div className="view-container">
       <div className="view-header">
         <h1 className="view-title">代理服务器</h1>
         <div className="header-controls">
+          <button
+            type="button"
+            className="btn"
+            onClick={checkAllNodes}
+            disabled={entries.length === 0 || anyNodeChecking}
+          >
+            <Globe size={14} />
+            {anyNodeChecking ? 'IP 检测中...' : '全部 IP 检测'}
+          </button>
           <button type="button" className="btn" onClick={testAll} disabled={entries.length === 0}>
             <Activity size={14} />
             全部测速
@@ -295,20 +432,28 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: '16%' }}>通道名称</th>
-                <th style={{ width: '10%' }}>协议</th>
-                <th style={{ width: '20%' }}>地址与端口</th>
-                <th style={{ width: '16%' }}>认证</th>
-                <th style={{ width: '24%' }}>端到端探测（期望 204）</th>
-                <th style={{ width: 140 }}>操作</th>
+                <th style={{ width: '13%' }}>通道名称</th>
+                <th style={{ width: '8%' }}>协议</th>
+                <th style={{ width: '17%' }}>地址与端口</th>
+                <th style={{ width: '13%' }}>认证</th>
+                <th style={{ width: '19%' }}>端到端探测（期望 204）</th>
+                <th style={{ width: '18%' }}>节点 IP / Google 状态</th>
+                <th style={{ width: 196 }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {entries.map(([key, p]) => {
                 const res = results[key];
                 const isBusy = !!testing[key];
+                const nodeRes = nodeResults[key];
+                const isNodeBusy = !!nodeChecking[key];
+                const isSelected = selectedKey === key;
                 return (
-                  <tr key={key}>
+                  <tr
+                    key={key}
+                    className={`node-row-clickable${isSelected ? ' node-row-selected' : ''}`}
+                    onClick={() => setSelectedKey((prev) => (prev === key ? null : key))}
+                  >
                     <td>
                       <strong>{key}</strong>
                     </td>
@@ -329,6 +474,15 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                       )}
                     </td>
                     <td>
+                      {isNodeBusy ? (
+                        <span style={{ color: 'var(--text-muted)' }}>正在检测...</span>
+                      ) : nodeRes ? (
+                        renderNodeCell(nodeRes)
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)' }}>未检测</span>
+                      )}
+                    </td>
+                    <td onClick={(e) => e.stopPropagation()}>
                       <div style={{ display: 'flex', gap: 4 }}>
                         <button
                           type="button"
@@ -337,6 +491,14 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                           onClick={() => runProbe(key, p)}
                         >
                           测速
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={isNodeBusy}
+                          onClick={() => runNodeCheck(key, p, true)}
+                        >
+                          IP检测
                         </button>
                         <button
                           type="button"
@@ -363,6 +525,17 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
           </table>
         )}
       </div>
+
+      {selectedKey && selectedProxy && (
+        <ProxyNodeInspector
+          proxyKey={selectedKey}
+          proxy={selectedProxy}
+          result={nodeResults[selectedKey] || null}
+          loading={!!nodeChecking[selectedKey]}
+          onRecheck={() => runNodeCheck(selectedKey, selectedProxy, true)}
+          onClose={() => setSelectedKey(null)}
+        />
+      )}
 
       {modalOpen && (
         <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
@@ -459,19 +632,30 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                 </div>
 
                 {modalTestRes && <div style={{ paddingTop: 4 }}>{renderProbeStage(modalTestRes)}</div>}
+                {modalNodeRes && renderModalNodePreview(modalNodeRes)}
               </div>
 
               <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ marginRight: 'auto' }}
-                  disabled={modalTesting}
-                  onClick={handleModalTest}
-                >
-                  <Activity size={14} />
-                  {modalTesting ? '测速中...' : '测试连通性'}
-                </button>
+                <div className="node-modal-footer-left">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={modalTesting}
+                    onClick={handleModalTest}
+                  >
+                    <Activity size={14} />
+                    {modalTesting ? '测速中...' : '测试连通性'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={modalNodeChecking}
+                    onClick={handleModalNodeCheck}
+                  >
+                    <Globe size={14} />
+                    {modalNodeChecking ? 'IP 检测中...' : 'IP 检测'}
+                  </button>
+                </div>
                 <button type="button" className="btn" onClick={() => setModalOpen(false)}>
                   取消
                 </button>
