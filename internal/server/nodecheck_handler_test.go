@@ -1,14 +1,16 @@
 package server
+
 import (
 	"encoding/json"
 	"io"
+	"mini-proxifier/internal/config"
+	"mini-proxifier/internal/upstream"
 	"net/http"
 	"net/http/cookiejar"
 	"strings"
 	"testing"
-	"mini-proxifier/internal/config"
-	"mini-proxifier/internal/upstream"
 )
+
 func TestHandleCheckProxyNodeAuthCSRFMethodAndResponse(t *testing.T) {
 	srv, mgr, baseURL := startTestServer(t)
 	// Save a dummy secret password to ensure it is never leaked in responses.

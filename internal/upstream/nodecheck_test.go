@@ -1,9 +1,11 @@
 package upstream
+
 import (
 	"bufio"
 	"context"
 	"encoding/base64"
 	"io"
+	"mini-proxifier/internal/config"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"mini-proxifier/internal/config"
 )
+
 func localTestDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, network, addr)
@@ -123,11 +125,15 @@ func TestCheckProxyNodeWarnSorryAnd429(t *testing.T) {
 func TestCheckProxyNodeIPProviderFallback(t *testing.T) {
 	gSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	defer gSrv.Close()
-	failWho := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"success":false,"message":"limited"}`)) }))
+	failWho := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":false,"message":"limited"}`))
+	}))
 	defer failWho.Close()
 	failInfo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) }))
 	defer failInfo.Close()
-	failAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"status":"fail","message":"reserved"}`)) }))
+	failAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"fail","message":"reserved"}`))
+	}))
 	defer failAPI.Close()
 	okCF := newCFTraceServer(t, "198.51.100.77", "JP")
 	defer okCF.Close()
@@ -267,5 +273,14 @@ func TestCheckProxyNodeViaMockHTTPConnectProxy(t *testing.T) {
 	mu.Unlock()
 	if c < 2 || a < 2 {
 		t.Fatalf("expected >=2 authenticated CONNECT tunnels, got %d/%d", a, c)
+	}
+}
+
+func TestExtractGoogleRegionHintFormats(t *testing.T) {
+	if got := extractGoogleRegionHint([]byte(`<div class="O3yKUb">Singapore</div>`)); got != "Singapore" {
+		t.Fatalf("O3yKUb hint = %q, want Singapore", got)
+	}
+	if got := extractGoogleRegionHint([]byte(`<a href="https://policies.google.com/terms?hl=en-SG&amp;fg=1">Terms</a>`)); got != "SG" {
+		t.Fatalf("terms hl hint = %q, want SG", got)
 	}
 }

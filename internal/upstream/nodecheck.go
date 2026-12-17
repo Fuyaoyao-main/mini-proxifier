@@ -1,4 +1,5 @@
 package upstream
+
 import (
 	"context"
 	"crypto/tls"
@@ -6,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mini-proxifier/internal/config"
+	"mini-proxifier/internal/version"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,9 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"mini-proxifier/internal/config"
-	"mini-proxifier/internal/version"
 )
+
 const (
 	defaultNodeCheckTimeout = 12 * time.Second
 	defaultGoogleCheckURL   = "https://www.google.com/"
@@ -25,6 +27,7 @@ const (
 	maxIPBodyBytes          = 64 * 1024
 	googleBrowserUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
 type IPProvider struct {
 	Name string
 	URL  string
@@ -90,6 +93,7 @@ type ipProbeResult struct {
 	source      string
 	errMsg      string
 }
+
 func DefaultIPProviders() []IPProvider {
 	return []IPProvider{
 		{Name: "ipwho.is", URL: "https://ipwho.is/", Kind: "ipwho"},
@@ -406,7 +410,7 @@ func parseIPWho(body []byte) (ipProbeResult, error) {
 	return ipProbeResult{
 		exitIP: ip, country: strings.TrimSpace(raw.Country),
 		countryCode: strings.ToUpper(strings.TrimSpace(raw.CountryCode)),
-		region: strings.TrimSpace(raw.Region), city: strings.TrimSpace(raw.City),
+		region:      strings.TrimSpace(raw.Region), city: strings.TrimSpace(raw.City),
 		asn: asn, org: strings.TrimSpace(raw.Connection.Org),
 		isp: strings.TrimSpace(raw.Connection.ISP), timezone: strings.TrimSpace(raw.Timezone.ID),
 	}, nil
@@ -469,7 +473,7 @@ func parseIPAPI(body []byte) (ipProbeResult, error) {
 	return ipProbeResult{
 		exitIP: ip, country: strings.TrimSpace(raw.Country),
 		countryCode: strings.ToUpper(strings.TrimSpace(raw.CountryCode)),
-		region: strings.TrimSpace(raw.RegionName), city: strings.TrimSpace(raw.City),
+		region:      strings.TrimSpace(raw.RegionName), city: strings.TrimSpace(raw.City),
 		asn: asn, org: org, isp: strings.TrimSpace(raw.ISP),
 	}, nil
 }
@@ -520,10 +524,13 @@ func isGoogleSorryURL(u *url.URL) bool {
 	p := strings.ToLower(u.Path)
 	return p == "/sorry" || strings.HasPrefix(p, "/sorry/")
 }
+
 var (
-	reGoogleRegionFooter = regexp.MustCompile(`<div[^>]*class="[^"]*\buU7dJb\b[^"]*"[^>]*>([^<]{1,64})</div>`)
-	reGoogleRegionSpan   = regexp.MustCompile(`<span[^>]*class="[^"]*\bQ8LRLc\b[^"]*"[^>]*>([^<]{1,64})</span>`)
+	reGoogleRegionFooter    = regexp.MustCompile(`<div[^>]*class="[^"]*\b(?:uU7dJb|O3yKUb)\b[^"]*"[^>]*>([^<]{1,64})</div>`)
+	reGoogleRegionSpan      = regexp.MustCompile(`<span[^>]*class="[^"]*\bQ8LRLc\b[^"]*"[^>]*>([^<]{1,64})</span>`)
+	reGoogleTermsLangRegion = regexp.MustCompile(`policies\.google\.com/terms\?hl=[a-zA-Z]{2,3}-([A-Z]{2})\b`)
 )
+
 func extractGoogleRegionHint(body []byte) string {
 	if len(body) == 0 {
 		return ""
@@ -533,6 +540,11 @@ func extractGoogleRegionHint(body []byte) string {
 			if s := strings.TrimSpace(string(m[1])); s != "" {
 				return s
 			}
+		}
+	}
+	if m := reGoogleTermsLangRegion.FindSubmatch(body); len(m) == 2 {
+		if cc := strings.TrimSpace(string(m[1])); cc != "" {
+			return cc
 		}
 	}
 	return ""
