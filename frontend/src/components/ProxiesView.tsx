@@ -1,8 +1,18 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, Globe, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { Activity, ArrowRightLeft, Check, Globe, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type { AppConfig, ProxyConfig, ProxyNodeCheckResult, ProxyTestResult } from '../types';
 import { api } from '../api';
 import { ProxyNodeInspector, getNodeStatusMeta } from './ProxyNodeInspector';
+import { ProxySwitchModal } from './ProxySwitchModal';
+import {
+  DEFAULT_SWITCH_PROXY_OPTIONS,
+  applySwitchProxy,
+  formatSwitchProxySummary,
+  getProxyUsageSummary,
+  previewSwitchProxy,
+  type ProxyUsageSummary,
+  type SwitchProxyOptions,
+} from '../utils/proxySwitch';
 
 interface Props {
   config: AppConfig;
@@ -61,11 +71,33 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
   const [modalNodeRes, setModalNodeRes] = useState<ProxyNodeCheckResult | null>(null);
   const [modalNodeChecking, setModalNodeChecking] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [switchTargetKey, setSwitchTargetKey] = useState<string | null>(null);
+  const [switching, setSwitching] = useState(false);
 
   const entries = useMemo(
     () => Object.entries(config.proxies || {}).sort(([a], [b]) => a.localeCompare(b)),
     [config.proxies]
   );
+
+  const usageByKey = useMemo(() => {
+    const map: Record<string, { usage: ProxyUsageSummary; isAllPrimary: boolean; tooltip: string }> = {};
+    for (const [k] of entries) {
+      const usage = getProxyUsageSummary(config, k);
+      const fullPreview = previewSwitchProxy(config, k, DEFAULT_SWITCH_PROXY_OPTIONS);
+      const isAllPrimary = fullPreview.totalChanges === 0 && usage.totalReferences > 0;
+      const parts: string[] = [];
+      if (usage.isDefaultProxy) parts.push('默认兜底代理');
+      if (usage.isSystemDNSProxy) parts.push('系统 DNS 代理');
+      if (usage.activeRuleCount > 0) parts.push(`${usage.activeRuleCount} 条当前代理规则`);
+      if (usage.profileCount > 0) parts.push(`${usage.profileCount} 个配置方案`);
+      map[k] = {
+        usage,
+        isAllPrimary,
+        tooltip: parts.length > 0 ? `正在使用：${parts.join('、')}` : '当前未被规则或系统 DNS 引用',
+      };
+    }
+    return map;
+  }, [config, entries]);
 
   const anyNodeChecking = useMemo(
     () => Object.values(nodeChecking).some(Boolean),
@@ -310,6 +342,27 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     if (selectedKey === key) {
       setSelectedKey(null);
     }
+    if (switchTargetKey === key) {
+      setSwitchTargetKey(null);
+    }
+  };
+
+  const handleConfirmSwitch = async (options: SwitchProxyOptions) => {
+    if (!switchTargetKey) return;
+    let built: ReturnType<typeof applySwitchProxy>;
+    try {
+      built = applySwitchProxy(config, switchTargetKey, options);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    setSwitching(true);
+    try {
+      await onSaveConfig(built.nextConfig, formatSwitchProxySummary(built.preview));
+      setSwitchTargetKey(null);
+    } finally {
+      setSwitching(false);
+    }
   };
 
   const renderProbeStage = (res: ProxyTestResult) => {
@@ -396,6 +449,7 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
   };
 
   const selectedProxy = selectedKey ? config.proxies?.[selectedKey] : undefined;
+  const switchTargetProxy = switchTargetKey ? config.proxies?.[switchTargetKey] : undefined;
 
   return (
     <div className="view-container">
@@ -432,13 +486,13 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
           <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: '13%' }}>通道名称</th>
-                <th style={{ width: '8%' }}>协议</th>
-                <th style={{ width: '17%' }}>地址与端口</th>
-                <th style={{ width: '13%' }}>认证</th>
-                <th style={{ width: '19%' }}>端到端探测（期望 204）</th>
-                <th style={{ width: '18%' }}>节点 IP / Google 状态</th>
-                <th style={{ width: 196 }}>操作</th>
+                <th style={{ width: '16%' }}>通道名称</th>
+                <th style={{ width: '7%' }}>协议</th>
+                <th style={{ width: '15%' }}>地址与端口</th>
+                <th style={{ width: '11%' }}>认证</th>
+                <th style={{ width: '17%' }}>端到端探测（期望 204）</th>
+                <th style={{ width: '16%' }}>节点 IP / Google 状态</th>
+                <th style={{ width: 276 }}>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -448,6 +502,9 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                 const nodeRes = nodeResults[key];
                 const isNodeBusy = !!nodeChecking[key];
                 const isSelected = selectedKey === key;
+                const usageInfo = usageByKey[key];
+                const usage = usageInfo?.usage;
+                const isAllPrimary = !!usageInfo?.isAllPrimary;
                 return (
                   <tr
                     key={key}
@@ -455,7 +512,31 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                     onClick={() => setSelectedKey((prev) => (prev === key ? null : key))}
                   >
                     <td>
-                      <strong>{key}</strong>
+                      <div className="proxy-name-cell" title={usageInfo?.tooltip}>
+                        <strong>{key}</strong>
+                        {usage && usage.totalReferences > 0 && (
+                          <div className="proxy-usage-tags">
+                            {isAllPrimary ? (
+                              <span className="proxy-usage-tag proxy-usage-tag-primary">当前主力</span>
+                            ) : (
+                              <>
+                                {usage.isDefaultProxy && (
+                                  <span className="proxy-usage-tag proxy-usage-tag-accent">默认</span>
+                                )}
+                                {usage.isSystemDNSProxy && (
+                                  <span className="proxy-usage-tag proxy-usage-tag-accent">DNS</span>
+                                )}
+                                {usage.activeRuleCount > 0 && (
+                                  <span className="proxy-usage-tag">规则×{usage.activeRuleCount}</span>
+                                )}
+                                {usage.profileCount > 0 && (
+                                  <span className="proxy-usage-tag">方案×{usage.profileCount}</span>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </td>
                     <td className="mono">{p.type.toUpperCase()}</td>
                     <td className="mono">{p.address}</td>
@@ -483,7 +564,28 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                       )}
                     </td>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'flex', gap: 4 }}>
+                      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                        {isAllPrimary ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-switch-active"
+                            disabled
+                            title="默认兜底、当前代理规则、系统 DNS 与全部配置方案均已指向此代理"
+                          >
+                            <Check size={13} />
+                            当前主力
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-switch-proxy"
+                            onClick={() => setSwitchTargetKey(key)}
+                            title="一键切换默认代理、代理规则、系统 DNS 与配置方案至此通道"
+                          >
+                            <ArrowRightLeft size={13} />
+                            一键切换
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -534,6 +636,19 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
           loading={!!nodeChecking[selectedKey]}
           onRecheck={() => runNodeCheck(selectedKey, selectedProxy, true)}
           onClose={() => setSelectedKey(null)}
+        />
+      )}
+
+      {switchTargetKey && switchTargetProxy && (
+        <ProxySwitchModal
+          config={config}
+          targetKey={switchTargetKey}
+          targetProxy={switchTargetProxy}
+          saving={switching}
+          onClose={() => {
+            if (!switching) setSwitchTargetKey(null);
+          }}
+          onConfirm={handleConfirmSwitch}
         />
       )}
 

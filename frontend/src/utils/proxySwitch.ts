@@ -1,0 +1,265 @@
+import type { AppConfig, Rule, RuleProfile } from '../types';
+
+export interface SwitchProxyOptions {
+  includeDefaultProxy: boolean;
+  includeActiveRules: boolean;
+  includeSystemDNS: boolean;
+  includeAllProfiles: boolean;
+}
+
+export const DEFAULT_SWITCH_PROXY_OPTIONS: SwitchProxyOptions = {
+  includeDefaultProxy: true,
+  includeActiveRules: true,
+  includeSystemDNS: true,
+  includeAllProfiles: true,
+};
+
+export interface ProxyUsageSummary {
+  isDefaultProxy: boolean;
+  isSystemDNSProxy: boolean;
+  activeRuleCount: number;
+  profileCount: number;
+  profileDefaultCount: number;
+  profileRuleCount: number;
+  totalReferences: number;
+}
+
+export interface SwitchProxyPreview {
+  targetKey: string;
+  options: SwitchProxyOptions;
+  defaultProxyApplicable: boolean;
+  defaultProxyChanged: boolean;
+  previousDefaultProxy: string;
+  systemDNSProxyChanged: boolean;
+  previousSystemDNSProxy: string;
+  activeProxyRulesTotal: number;
+  activeRulesChanged: number;
+  profilesTotal: number;
+  profilesChanged: number;
+  profileDefaultsChanged: number;
+  profileRulesChanged: number;
+  totalChanges: number;
+}
+
+function hasProxyKey(config: AppConfig, key: string): boolean {
+  return Boolean(key) && Object.prototype.hasOwnProperty.call(config.proxies || {}, key);
+}
+
+function cloneRule(rule: Rule, nextProxy?: string): Rule {
+  const cloned: Rule = {
+    ...rule,
+    processes: [...(rule.processes || [])],
+    ...(rule.ports && rule.ports.length > 0 ? { ports: [...rule.ports] } : {}),
+  };
+  if (nextProxy !== undefined) {
+    cloned.proxy = nextProxy;
+  }
+  return cloned;
+}
+
+function shouldUpdateDefaultProxyField(action: string | undefined, currentProxy: string | undefined): boolean {
+  if (action === 'proxy') return true;
+  return Boolean(currentProxy && currentProxy.trim() !== '');
+}
+
+export function normalizeSwitchProxyOptions(
+  options?: Partial<SwitchProxyOptions>
+): SwitchProxyOptions {
+  return {
+    includeDefaultProxy: options?.includeDefaultProxy ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeDefaultProxy,
+    includeActiveRules: options?.includeActiveRules ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeActiveRules,
+    includeSystemDNS: options?.includeSystemDNS ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeSystemDNS,
+    includeAllProfiles: options?.includeAllProfiles ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeAllProfiles,
+  };
+}
+
+export function getProxyUsageSummary(config: AppConfig, proxyKey: string): ProxyUsageSummary {
+  const isDefaultProxy = config.default_action === 'proxy' && config.default_proxy === proxyKey;
+  const isSystemDNSProxy = config.system_dns_proxy === proxyKey;
+  const activeRuleCount = (config.rules || []).filter(
+    (r) => r.action === 'proxy' && r.proxy === proxyKey
+  ).length;
+
+  let profileCount = 0;
+  let profileDefaultCount = 0;
+  let profileRuleCount = 0;
+
+  for (const prof of config.profiles || []) {
+    const defHit = prof.default_action === 'proxy' && prof.default_proxy === proxyKey;
+    const ruleHits = (prof.rules || []).filter(
+      (r) => r.action === 'proxy' && r.proxy === proxyKey
+    ).length;
+    if (defHit) profileDefaultCount += 1;
+    profileRuleCount += ruleHits;
+    if (defHit || ruleHits > 0) profileCount += 1;
+  }
+
+  const totalReferences =
+    (isDefaultProxy ? 1 : 0) +
+    (isSystemDNSProxy ? 1 : 0) +
+    activeRuleCount +
+    profileDefaultCount +
+    profileRuleCount;
+
+  return {
+    isDefaultProxy,
+    isSystemDNSProxy,
+    activeRuleCount,
+    profileCount,
+    profileDefaultCount,
+    profileRuleCount,
+    totalReferences,
+  };
+}
+
+export function applySwitchProxy(
+  config: AppConfig,
+  targetKey: string,
+  options?: Partial<SwitchProxyOptions>
+): { nextConfig: AppConfig; preview: SwitchProxyPreview } {
+  const key = targetKey.trim();
+  if (!hasProxyKey(config, key)) {
+    throw new Error(`目标代理「${targetKey}」不存在，无法切换`);
+  }
+
+  const opts = normalizeSwitchProxyOptions(options);
+
+  const prevDefaultProxy = config.default_proxy || '';
+  const defaultProxyApplicable = shouldUpdateDefaultProxyField(config.default_action, config.default_proxy);
+  const defaultProxyChanged =
+    opts.includeDefaultProxy && defaultProxyApplicable && prevDefaultProxy !== key;
+  const nextDefaultProxy = defaultProxyChanged ? key : config.default_proxy;
+
+  const prevSystemDNSProxy = config.system_dns_proxy || '';
+  const systemDNSProxyChanged = opts.includeSystemDNS && prevSystemDNSProxy !== key;
+  const nextSystemDNSProxy = systemDNSProxyChanged ? key : config.system_dns_proxy;
+
+  let activeProxyRulesTotal = 0;
+  let activeRulesChanged = 0;
+  const nextRules: Rule[] = (config.rules || []).map((rule) => {
+    if (rule.action === 'proxy') {
+      activeProxyRulesTotal += 1;
+      if (opts.includeActiveRules && rule.proxy !== key) {
+        activeRulesChanged += 1;
+        return cloneRule(rule, key);
+      }
+    }
+    return cloneRule(rule);
+  });
+
+  const profiles = config.profiles || [];
+  let profilesChanged = 0;
+  let profileDefaultsChanged = 0;
+  let profileRulesChanged = 0;
+
+  const nextProfiles: RuleProfile[] | undefined = config.profiles
+    ? profiles.map((prof) => {
+        const isActiveProfile = Boolean(config.active_profile) && prof.name === config.active_profile;
+        const updateProfDefault = opts.includeAllProfiles || (isActiveProfile && opts.includeDefaultProxy);
+        const updateProfRules = opts.includeAllProfiles || (isActiveProfile && opts.includeActiveRules);
+
+        let profDirty = false;
+        let nextProfDefault = prof.default_proxy;
+
+        if (
+          updateProfDefault &&
+          shouldUpdateDefaultProxyField(prof.default_action, prof.default_proxy) &&
+          (prof.default_proxy || '') !== key
+        ) {
+          nextProfDefault = key;
+          profileDefaultsChanged += 1;
+          profDirty = true;
+        }
+
+        const nextProfRules = (prof.rules || []).map((rule) => {
+          if (updateProfRules && rule.action === 'proxy' && rule.proxy !== key) {
+            profileRulesChanged += 1;
+            profDirty = true;
+            return cloneRule(rule, key);
+          }
+          return cloneRule(rule);
+        });
+
+        if (profDirty) {
+          profilesChanged += 1;
+        }
+
+        return {
+          ...prof,
+          default_proxy: nextProfDefault,
+          rules: nextProfRules,
+        };
+      })
+    : undefined;
+
+  const totalChanges =
+    (defaultProxyChanged ? 1 : 0) +
+    (systemDNSProxyChanged ? 1 : 0) +
+    activeRulesChanged +
+    profileDefaultsChanged +
+    profileRulesChanged;
+
+  const nextConfig: AppConfig = {
+    ...config,
+    proxies: { ...(config.proxies || {}) },
+    rules: nextRules,
+    default_proxy: nextDefaultProxy,
+    system_dns_proxy: nextSystemDNSProxy,
+    ...(nextProfiles !== undefined ? { profiles: nextProfiles } : {}),
+  };
+
+  return {
+    nextConfig,
+    preview: {
+      targetKey: key,
+      options: opts,
+      defaultProxyApplicable,
+      defaultProxyChanged,
+      previousDefaultProxy: prevDefaultProxy,
+      systemDNSProxyChanged,
+      previousSystemDNSProxy: prevSystemDNSProxy,
+      activeProxyRulesTotal,
+      activeRulesChanged,
+      profilesTotal: profiles.length,
+      profilesChanged,
+      profileDefaultsChanged,
+      profileRulesChanged,
+      totalChanges,
+    },
+  };
+}
+
+export function previewSwitchProxy(
+  config: AppConfig,
+  targetKey: string,
+  options?: Partial<SwitchProxyOptions>
+): SwitchProxyPreview {
+  return applySwitchProxy(config, targetKey, options).preview;
+}
+
+export function formatSwitchProxySummary(preview: SwitchProxyPreview): string {
+  const parts: string[] = [];
+  if (preview.defaultProxyChanged) {
+    parts.push('默认兜底代理');
+  }
+  if (preview.systemDNSProxyChanged) {
+    parts.push('系统 DNS 代理');
+  }
+  if (preview.activeRulesChanged > 0) {
+    parts.push(`${preview.activeRulesChanged} 条当前代理规则`);
+  }
+  if (preview.profilesChanged > 0) {
+    const sub: string[] = [];
+    if (preview.profileDefaultsChanged > 0) {
+      sub.push(`${preview.profileDefaultsChanged} 处兜底`);
+    }
+    if (preview.profileRulesChanged > 0) {
+      sub.push(`${preview.profileRulesChanged} 条规则`);
+    }
+    parts.push(`${preview.profilesChanged} 个配置方案（${sub.join('、')}）`);
+  }
+  if (parts.length === 0) {
+    return `所有所选范围均已使用代理「${preview.targetKey}」`;
+  }
+  return `已一键切换至代理「${preview.targetKey}」（已更新：${parts.join('、')}）`;
+}
