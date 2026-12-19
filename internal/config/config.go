@@ -56,9 +56,11 @@ var DefaultSystemDNSDirectDomains = []string{
 	"douyin.com", "bytedance.com", "byteimg.com", "toutiao.com", "feishu.cn",
 	"163.com", "126.net", "netease.com",
 	"sina.com", "weibo.com",
-	"mi.com", "xiaomi.com", "huawei.com", "dingtalk.com",
+	"mi.com", "xiaomi.com", "huawei.com", "lenovo.com", "lenovomm.com", "dingtalk.com",
 	"meituan.com", "dianping.com", "ctrip.com", "pinduoduo.com",
 	"csdn.net", "gitee.com", "cnblogs.com",
+	// Domestic DoH/DNS endpoints used by local proxy clients (Clash/FlClash/Mihomo) to prevent bootstrap deadlocks.
+	"doh.pub", "dot.pub", "dns.pub", "alidns.com",
 }
 
 var alwaysLocalDNSSuffixes = []string{

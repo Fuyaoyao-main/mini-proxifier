@@ -270,48 +270,116 @@ func QueryDNSOverTCP(
 }
 
 // DoHClientPool maintains reusable HTTP/2-capable clients per upstream proxy so DoH
-// queries reuse persistent TLS tunnels on port 443 (bypassing upstream port-53 hijacking).
+// queries reuse persistent TLS tunnels on port 443 (bypassing upstream port-53 hijacking),
+// and evicts stale pooled transports on post-sleep / proxy-restart errors.
 type DoHClientPool struct {
-	mu      sync.Mutex
-	clients map[string]*http.Client
+	mu            sync.Mutex
+	clients       map[string]*http.Client
+	lastReset     map[string]time.Time
+	resetCooldown time.Duration
+	newClientFn   func(proxyCfg config.ProxyConfig) *http.Client
 }
 
 func NewDoHClientPool() *DoHClientPool {
 	return &DoHClientPool{
-		clients: make(map[string]*http.Client, 4),
+		clients:       make(map[string]*http.Client, 4),
+		lastReset:     make(map[string]time.Time, 4),
+		resetCooldown: defaultDoHResetCooldown,
 	}
 }
 
+func dohPoolKey(proxyCfg config.ProxyConfig) string {
+	return fmt.Sprintf("%s|%s|%s|%s", proxyCfg.Type, proxyCfg.Address, proxyCfg.Username, proxyCfg.Password)
+}
+
+func dohPoolEndpointKey(proxyCfg config.ProxyConfig, dohURL string) string {
+	base := dohPoolKey(proxyCfg)
+	host := dohHostOf(dohURL)
+	if host == "" {
+		return base
+	}
+	return base + "|" + host
+}
+
 func (p *DoHClientPool) ClientFor(proxyCfg config.ProxyConfig) *http.Client {
-	key := fmt.Sprintf("%s|%s|%s|%s", proxyCfg.Type, proxyCfg.Address, proxyCfg.Username, proxyCfg.Password)
+	return p.ClientForEndpoint(proxyCfg, "")
+}
+
+// ClientForEndpoint returns a dedicated HTTP/2-capable client per (proxy, DoH host) so a
+// stalled or reset upstream resolver never evicts healthy connections to backup DoH resolvers.
+func (p *DoHClientPool) ClientForEndpoint(proxyCfg config.ProxyConfig, dohURL string) *http.Client {
+	key := dohPoolEndpointKey(proxyCfg, dohURL)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if c, ok := p.clients[key]; ok {
 		return c
 	}
-	pc := proxyCfg
-	tr := &http.Transport{
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          8,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, portStr, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			portNum, err := strconv.ParseUint(portStr, 10, 16)
-			if err != nil || portNum == 0 {
-				return nil, fmt.Errorf("invalid doh dial port %q", portStr)
-			}
-			return upstream.DialContext(ctx, pc, host, uint16(portNum), 5*time.Second)
-		},
+	var client *http.Client
+	if p.newClientFn != nil {
+		client = p.newClientFn(proxyCfg)
+	} else {
+		pc := proxyCfg
+		tr := &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          8,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 4 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, portStr, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				portNum, err := strconv.ParseUint(portStr, 10, 16)
+				if err != nil || portNum == 0 {
+					return nil, fmt.Errorf("invalid doh dial port %q", portStr)
+				}
+				return upstream.DialContext(ctx, pc, host, uint16(portNum), 4*time.Second)
+			},
+		}
+		client = &http.Client{Transport: tr}
 	}
-	client := &http.Client{Transport: tr}
 	p.clients[key] = client
 	return client
+}
+
+// ResetOnError evicts failedClient from the pool and closes its idle connections when err
+// indicates transport trouble (e.g. half-open HTTP/2 socket after S3 sleep resume or proxy restart).
+// Comparing against failedClient plus a per-proxy cooldown ensures concurrent errors from the
+// same failure wave only reset the pool once without tearing down a freshly created replacement.
+func (p *DoHClientPool) ResetOnError(proxyCfg config.ProxyConfig, failedClient *http.Client, err error) bool {
+	return p.ResetEndpointOnError(proxyCfg, "", failedClient, err)
+}
+
+func (p *DoHClientPool) ResetEndpointOnError(proxyCfg config.ProxyConfig, dohURL string, failedClient *http.Client, err error) bool {
+	if p == nil || failedClient == nil || !isTransportResettableErr(err) {
+		return false
+	}
+	key := dohPoolEndpointKey(proxyCfg, dohURL)
+	now := time.Now()
+	var evicted *http.Client
+
+	p.mu.Lock()
+	cur, ok := p.clients[key]
+	if ok && cur == failedClient {
+		cooldown := p.resetCooldown
+		if cooldown <= 0 {
+			cooldown = defaultDoHResetCooldown
+		}
+		if last, hasLast := p.lastReset[key]; !hasLast || now.Sub(last) >= cooldown {
+			delete(p.clients, key)
+			p.lastReset[key] = now
+			evicted = cur
+		}
+	}
+	p.mu.Unlock()
+
+	if evicted != nil {
+		evicted.CloseIdleConnections()
+		return true
+	}
+	return false
 }
 
 func (p *DoHClientPool) CloseAll() {
@@ -324,6 +392,7 @@ func (p *DoHClientPool) CloseAll() {
 		clients = append(clients, c)
 	}
 	clear(p.clients)
+	clear(p.lastReset)
 	p.mu.Unlock()
 	for _, c := range clients {
 		c.CloseIdleConnections()

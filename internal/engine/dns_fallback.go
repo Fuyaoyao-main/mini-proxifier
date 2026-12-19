@@ -1,0 +1,255 @@
+package engine
+
+import (
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	dohFailoverLogCooldown = 15 * time.Second
+	dohCooldownStep1       = 15 * time.Second
+	dohCooldownStep2       = 30 * time.Second
+	dohCooldownMax         = 60 * time.Second
+)
+
+// builtinPublicDoHFallbacks are well-known public RFC 8484 DoH resolvers used strictly
+// as failover candidates over the exact same upstream proxy (zero DNS leak).
+// 1.1.1.1 precedes dns.google because IP literals avoid remote DNS lookup inside the proxy.
+var builtinPublicDoHFallbacks = []string{
+	"https://cloudflare-dns.com/dns-query",
+	"https://1.1.1.1/dns-query",
+	"https://dns.google/dns-query",
+}
+
+var knownPublicDoHHosts = map[string]struct{}{
+	"cloudflare-dns.com": {},
+	"1.1.1.1":            {},
+	"1.0.0.1":            {},
+	"dns.google":         {},
+	"8.8.8.8":            {},
+	"8.8.4.4":            {},
+	"dns.quad9.net":      {},
+}
+
+func dohHostOf(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	return strings.ToLower(trimmed)
+}
+
+// buildDoHCandidates returns the ordered DoH endpoints for primaryURL.
+// Built-in backup public DoH endpoints are only appended when primaryURL itself targets a
+// well-known public DoH resolver, so private/corporate custom DoH URLs never leak to third parties.
+func buildDoHCandidates(primaryURL string) []string {
+	primary := strings.TrimSpace(primaryURL)
+	if primary == "" {
+		return nil
+	}
+	primaryHost := dohHostOf(primary)
+	if _, isPublic := knownPublicDoHHosts[primaryHost]; !isPublic {
+		return []string{primary}
+	}
+
+	out := make([]string, 0, len(builtinPublicDoHFallbacks)+1)
+	seenHosts := map[string]struct{}{primaryHost: {}}
+	out = append(out, primary)
+	for _, cand := range builtinPublicDoHFallbacks {
+		h := dohHostOf(cand)
+		if _, dup := seenHosts[h]; dup {
+			continue
+		}
+		seenHosts[h] = struct{}{}
+		out = append(out, cand)
+	}
+	return out
+}
+
+// isDoHFailoverEligibleErr reports whether an error from a DoH endpoint warrants failing over
+// to a backup public DoH endpoint through the same upstream proxy.
+func isDoHFailoverEligibleErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isTransportResettableErr(err) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "doh http status 5") ||
+		strings.Contains(lower, "doh http status 429")
+}
+
+type dohEndpointKey struct {
+	ProxyKey string
+	Host     string
+}
+
+type dohEndpointState struct {
+	failures      int
+	cooldownUntil time.Time
+	lastWarnAt    time.Time
+}
+
+// dohEndpointHealth tracks transient DoH endpoint failures per (proxy, host) so degraded
+// resolvers enter short cooldowns instead of stalling every browser DNS lookup behind a timeout.
+type dohEndpointHealth struct {
+	mu     sync.Mutex
+	states map[dohEndpointKey]*dohEndpointState
+}
+
+func newDoHEndpointHealth() *dohEndpointHealth {
+	return &dohEndpointHealth{
+		states: make(map[dohEndpointKey]*dohEndpointState, 8),
+	}
+}
+
+func (h *dohEndpointHealth) Clear() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	clear(h.states)
+	h.mu.Unlock()
+}
+
+func (h *dohEndpointHealth) OrderCandidates(proxyKey string, candidates []string, now time.Time) []string {
+	if h == nil || len(candidates) <= 1 {
+		return candidates
+	}
+	type coolingItem struct {
+		url   string
+		until time.Time
+		idx   int
+	}
+	healthy := make([]string, 0, len(candidates))
+	var cooling []coolingItem
+
+	h.mu.Lock()
+	for i, cand := range candidates {
+		st, ok := h.states[dohEndpointKey{ProxyKey: proxyKey, Host: dohHostOf(cand)}]
+		if !ok || !now.Before(st.cooldownUntil) {
+			healthy = append(healthy, cand)
+			continue
+		}
+		cooling = append(cooling, coolingItem{url: cand, until: st.cooldownUntil, idx: i})
+	}
+	h.mu.Unlock()
+
+	if len(cooling) == 0 {
+		return healthy
+	}
+	sort.Slice(cooling, func(i, j int) bool {
+		if cooling[i].until.Equal(cooling[j].until) {
+			return cooling[i].idx < cooling[j].idx
+		}
+		return cooling[i].until.Before(cooling[j].until)
+	})
+	for _, item := range cooling {
+		healthy = append(healthy, item.url)
+	}
+	return healthy
+}
+
+func (h *dohEndpointHealth) RecordSuccess(proxyKey, dohURL string) {
+	if h == nil {
+		return
+	}
+	key := dohEndpointKey{ProxyKey: proxyKey, Host: dohHostOf(dohURL)}
+	h.mu.Lock()
+	if st, ok := h.states[key]; ok {
+		st.failures = 0
+		st.cooldownUntil = time.Time{}
+	}
+	h.mu.Unlock()
+}
+
+func (h *dohEndpointHealth) RecordFailure(proxyKey, dohURL string, now time.Time, err error) {
+	if h == nil || !isDoHFailoverEligibleErr(err) {
+		return
+	}
+	key := dohEndpointKey{ProxyKey: proxyKey, Host: dohHostOf(dohURL)}
+	h.mu.Lock()
+	st, ok := h.states[key]
+	if !ok {
+		st = &dohEndpointState{}
+		h.states[key] = st
+	}
+	st.failures++
+	var cd time.Duration
+	switch st.failures {
+	case 1:
+		cd = dohCooldownStep1
+	case 2:
+		cd = dohCooldownStep2
+	default:
+		cd = dohCooldownMax
+	}
+	st.cooldownUntil = now.Add(cd)
+	h.mu.Unlock()
+}
+
+func (h *dohEndpointHealth) ShouldLogFailover(proxyKey, dohURL string, now time.Time) bool {
+	if h == nil {
+		return true
+	}
+	key := dohEndpointKey{ProxyKey: proxyKey, Host: dohHostOf(dohURL)}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st, ok := h.states[key]
+	if !ok {
+		st = &dohEndpointState{}
+		h.states[key] = st
+	}
+	if !st.lastWarnAt.IsZero() && now.Sub(st.lastWarnAt) < dohFailoverLogCooldown {
+		return false
+	}
+	st.lastWarnAt = now
+	return true
+}
+
+func computeDoHAttemptTimeout(remaining time.Duration, idx, total int) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	if idx >= total-1 || total <= 1 {
+		return remaining
+	}
+	if idx == 0 {
+		t := remaining * 55 / 100
+		if t < 1500*time.Millisecond {
+			t = min(remaining, 1500*time.Millisecond)
+		}
+		if t > 3200*time.Millisecond {
+			t = 3200 * time.Millisecond
+		}
+		return t
+	}
+	t := remaining * 55 / 100
+	if t < 1200*time.Millisecond {
+		t = min(remaining, 1200*time.Millisecond)
+	}
+	if t > 2000*time.Millisecond {
+		t = 2000 * time.Millisecond
+	}
+	return t
+}
+
+func buildDoHProbeQuery() []byte {
+	// Standard RFC 1035 query for example.com IN A (TxID=0x4D50 "MP").
+	return []byte{
+		0x4D, 0x50, 0x01, 0x00,
+		0x00, 0x01, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+		0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+		0x03, 'c', 'o', 'm',
+		0x00,
+		0x00, 0x01, 0x00, 0x01,
+	}
+}
