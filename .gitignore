@@ -20,3 +20,9 @@ internal/ui/dist/*
 Thumbs.db
 .vscode/
 .idea/
+
+# gemini-relay local transient state
+.relay/pending/
+.relay/staging/
+.relay/worktree/
+.relay/backup/

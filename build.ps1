@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.5.1"
+    [string]$Version = "0.5.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +25,7 @@ try {
     if (-not (Test-Path "node_modules")) {
         Invoke-Checked "npm ci" { npm.cmd ci }
     }
-    Invoke-Checked "frontend port parser tests" { node --test src/utils/ports.test.mjs }
+    Invoke-Checked "frontend utility tests" { node --test src/utils/ports.test.mjs src/utils/proxySwitch.test.mjs }
     Invoke-Checked "npm run build" { npm.cmd run build }
 } finally {
     Pop-Location
