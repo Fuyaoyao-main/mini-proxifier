@@ -134,8 +134,9 @@ func (l *SafeAsyncLogger) persistDetailsEnabled() bool {
 }
 
 // formatForDisk enforces default disk log privacy: per-connection traffic records are omitted
-// and per-connection error/warning lines have their target hostnames/IPs redacted unless
-// persistDetails or timed diagnostic logging is active.
+// and per-connection error/warning lines have their target hostnames/IPs redacted while
+// preserving diagnostic error reasons (timeout, EOF, proxy status, policy) unless persistDetails
+// or timed diagnostic logging is active.
 func (l *SafeAsyncLogger) formatForDisk(msg string) (string, bool) {
 	if l.persistDetailsEnabled() {
 		return msg, true
@@ -155,7 +156,9 @@ func (l *SafeAsyncLogger) formatForDisk(msg string) (string, bool) {
 			nl = "\n"
 		}
 		if idx := strings.Index(msg, " -> "); idx >= 0 {
-			return msg[:idx] + " -> <redacted> (enable diagnostic log mode for target details)" + nl, true
+			prefix := msg[:idx]
+			rest := strings.TrimSuffix(msg[idx+4:], nl)
+			return prefix + redactArrowRest(rest) + nl, true
 		}
 		if idx := strings.Index(msg, "dropping query "); idx >= 0 {
 			if fromIdx := strings.Index(msg[idx:], " from "); fromIdx >= 0 {
@@ -165,6 +168,52 @@ func (l *SafeAsyncLogger) formatForDisk(msg string) (string, bool) {
 		}
 	}
 	return msg, true
+}
+
+func redactArrowRest(rest string) string {
+	// 1. Proxied UDP DNS failure: "DNS <qname> (<type>) via <proxy> (<upstream>) failed: <err>"
+	if strings.HasPrefix(rest, "DNS ") {
+		if viaIdx := strings.Index(rest, " via "); viaIdx >= 0 {
+			return " -> DNS <redacted>" + sanitizeErrTail(rest[viaIdx:])
+		}
+	}
+	// 2. TCP-DNS failure: "TCP-DNS failed: <err>" or "TCP-DNS response length out of bounds (...)"
+	if strings.HasPrefix(rest, "TCP-DNS ") {
+		return " -> " + sanitizeErrTail(rest)
+	}
+	viaIdx := strings.Index(rest, " via ")
+	parenIdx := strings.Index(rest, " (")
+	// 3. Unresolved owner/image warnings: "<ip:port> (policy=...)" or "<ip:port> (matched via Default)"
+	if parenIdx >= 0 && (viaIdx < 0 || parenIdx < viaIdx) {
+		return " -> <redacted>" + rest[parenIdx:]
+	}
+	// 4. Proxied TCP dial failure: "<target:port> via <proxy> failed: <err>"
+	if viaIdx >= 0 {
+		return " -> <redacted>" + sanitizeErrTail(rest[viaIdx:])
+	}
+	// 5. Fail-closed fallback for any unknown future format containing " -> ".
+	return " -> <redacted> (enable diagnostic log mode for target details)"
+}
+
+// sanitizeErrTail strips any target hostname/IP that an error string itself could echo
+// while retaining the failure classification (EOF, timeout, socks5 code, HTTP status, etc.).
+func sanitizeErrTail(tail string) string {
+	for _, marker := range []string{"question mismatch:", "socks5 domain too long:"} {
+		if idx := strings.Index(tail, marker); idx >= 0 {
+			tail = tail[:idx+len(marker)] + " <redacted>"
+		}
+	}
+	// Direct (non-proxy) dial tcp errors may include a remote resolver/target IP;
+	// keep "dial proxy <local-proxy>: dial tcp <local-proxy>:" intact since proxy addr is local config.
+	if !strings.Contains(tail, "dial proxy ") {
+		if idx := strings.Index(tail, "dial tcp "); idx >= 0 {
+			after := tail[idx+len("dial tcp "):]
+			if sep := strings.Index(after, ": "); sep >= 0 {
+				tail = tail[:idx+len("dial tcp ")] + "<redacted>" + after[sep:]
+			}
+		}
+	}
+	return tail
 }
 
 func (l *SafeAsyncLogger) Write(p []byte) (int, error) {
