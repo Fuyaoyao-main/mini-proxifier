@@ -94,9 +94,26 @@ func (r *Resolver) Lookup(pid uint32) Info {
 }
 
 func queryProcessInfo(pid uint32) Info {
+	if info, ok := queryProcessInfoOpenProcess(pid); ok {
+		return info
+	}
+	if fullPath := queryProcessImagePathByNt(pid); fullPath != "" {
+		name := filepath.Base(fullPath)
+		if name != "" && name != "." && name != string(filepath.Separator) {
+			return Info{
+				PID:  pid,
+				Name: name,
+				Path: fullPath,
+			}
+		}
+	}
+	return Info{PID: pid}
+}
+
+func queryProcessInfoOpenProcess(pid uint32) (Info, bool) {
 	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, pid)
 	if err != nil {
-		return Info{PID: pid}
+		return Info{PID: pid}, false
 	}
 	defer syscall.CloseHandle(h)
 
@@ -109,14 +126,18 @@ func queryProcessInfo(pid uint32) Info {
 		uintptr(unsafe.Pointer(&size)),
 	)
 	if r1 == 0 || size == 0 {
-		return Info{PID: pid}
+		return Info{PID: pid}, false
 	}
 	fullPath := syscall.UTF16ToString(buf[:size])
+	name := filepath.Base(fullPath)
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		return Info{PID: pid}, false
+	}
 	return Info{
 		PID:  pid,
-		Name: filepath.Base(fullPath),
+		Name: name,
 		Path: fullPath,
-	}
+	}, true
 }
 
 // IsAdmin returns true if the current process runs with Administrator privileges.

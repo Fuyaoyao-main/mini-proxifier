@@ -35,6 +35,7 @@ const SAFE_WINDOWS_SYSTEM_PROCS = [
   'lsass.exe',
   'services.exe',
   'MsMpEng.exe',
+  'MpDefenderCoreService.exe',
   'NisSrv.exe',
   'SecurityHealthService.exe',
   'MoUsoCoreWorker.exe',
