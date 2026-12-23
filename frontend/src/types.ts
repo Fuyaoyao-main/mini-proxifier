@@ -1,7 +1,9 @@
 export type ActionType = 'proxy' | 'direct' | 'block';
 export type SystemDNSMode = 'off' | 'split' | 'proxy_all';
+export type DoHFailoverPolicy = 'off' | 'same_provider' | 'public';
 export type UnresolvedOwnerPolicy = 'direct' | 'block';
 export type PasswordAction = 'keep' | 'replace' | 'clear';
+
 
 export interface ProxyConfig {
   type: 'socks5' | 'http';
@@ -13,6 +15,7 @@ export interface ProxyConfig {
   password_source_key?: string;
 }
 
+
 export interface Rule {
   name: string;
   enabled?: boolean;
@@ -22,6 +25,7 @@ export interface Rule {
   proxy?: string;
 }
 
+
 export interface RuleProfile {
   name: string;
   description?: string;
@@ -30,6 +34,7 @@ export interface RuleProfile {
   default_proxy?: string;
   system_dns_mode?: SystemDNSMode;
 }
+
 
 export interface AppConfig {
   schema_version?: number;
@@ -49,6 +54,7 @@ export interface AppConfig {
   unresolved_owner_policy?: UnresolvedOwnerPolicy;
   strict_dual_stack?: boolean;
   dns_upstream?: string;
+  doh_failover_policy?: DoHFailoverPolicy;
   system_dns_mode?: SystemDNSMode;
   system_dns_proxy?: string;
   system_dns_direct_domains?: string[];
@@ -60,12 +66,14 @@ export interface AppConfig {
   profiles?: RuleProfile[];
 }
 
+
 export interface TrafficPoint {
   ts: number;
   tx_rate: number;
   rx_rate: number;
   active: number;
 }
+
 
 export interface TelemetrySummary {
   active_conns: number;
@@ -79,6 +87,7 @@ export interface TelemetrySummary {
   current_rx_bps: number;
   history: TrafficPoint[];
 }
+
 
 export interface AppStatus {
   version: string;
@@ -110,6 +119,7 @@ export interface AppStatus {
   summary: TelemetrySummary;
 }
 
+
 export interface DriverUnloadResult {
   existed: boolean;
   stop_requested: boolean;
@@ -122,6 +132,7 @@ export interface DriverUnloadResult {
   error?: string;
 }
 
+
 export interface CleanupResult {
   ok: boolean;
   engine_stopped: boolean;
@@ -133,6 +144,7 @@ export interface CleanupResult {
   message: string;
 }
 
+
 export interface EmergencyCleanupResponse {
   ok: boolean;
   error?: string;
@@ -140,6 +152,7 @@ export interface EmergencyCleanupResponse {
   cleanup?: CleanupResult;
   status?: AppStatus;
 }
+
 
 export interface ConnRecord {
   id: number;
@@ -163,6 +176,7 @@ export interface ConnRecord {
   duration_ms: number;
 }
 
+
 export interface LogEntry {
   id: number;
   time: string;
@@ -170,12 +184,14 @@ export interface LogEntry {
   message: string;
 }
 
+
 export interface RunningProcess {
   name: string;
   path: string;
   count: number;
   pid: number;
 }
+
 
 export interface ProxyTestResult {
   ok: boolean;
@@ -195,7 +211,9 @@ export interface ProxyTestResult {
   checked_at_ms: number;
 }
 
+
 export type ProxyNodeStatus = 'ok' | 'abnormal' | 'warn' | 'error';
+
 
 export interface ProxyNodeCheckResult {
   ok: boolean;
@@ -226,6 +244,7 @@ export interface ProxyNodeCheckResult {
   checked_at_ms: number;
   error?: string;
 }
+
 
 export interface StreamFrame {
   status: AppStatus;

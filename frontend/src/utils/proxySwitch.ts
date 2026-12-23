@@ -1,28 +1,45 @@
 import type { AppConfig, Rule, RuleProfile } from '../types';
 
+
+export type SystemDNSAutoStrategy = 'keep_current' | 'follow_default';
+export type SystemDNSProxySource = 'explicit' | 'default_proxy' | 'first_proxy' | 'none';
+
+
+export interface EffectiveSystemDNSProxy {
+  key: string;
+  source: SystemDNSProxySource;
+}
+
+
 export interface SwitchProxyOptions {
   includeDefaultProxy: boolean;
   includeActiveRules: boolean;
   includeSystemDNS: boolean;
   includeAllProfiles: boolean;
+  systemDNSAutoStrategy?: SystemDNSAutoStrategy;
 }
+
 
 export const DEFAULT_SWITCH_PROXY_OPTIONS: SwitchProxyOptions = {
   includeDefaultProxy: true,
   includeActiveRules: true,
   includeSystemDNS: true,
   includeAllProfiles: true,
+  systemDNSAutoStrategy: 'keep_current',
 };
+
 
 export interface ProxyUsageSummary {
   isDefaultProxy: boolean;
   isSystemDNSProxy: boolean;
+  isSystemDNSAutoEffective: boolean;
   activeRuleCount: number;
   profileCount: number;
   profileDefaultCount: number;
   profileRuleCount: number;
   totalReferences: number;
 }
+
 
 export interface SwitchProxyPreview {
   targetKey: string;
@@ -32,6 +49,13 @@ export interface SwitchProxyPreview {
   previousDefaultProxy: string;
   systemDNSProxyChanged: boolean;
   previousSystemDNSProxy: string;
+  systemDNSIsAuto: boolean;
+  systemDNSMode: string;
+  effectiveSystemDNSBefore: string;
+  effectiveSystemDNSAfter: string;
+  systemDNSEffectiveChanged: boolean;
+  systemDNSPinnedToPrevious: boolean;
+  systemDNSAutoFollowDrift: boolean;
   activeProxyRulesTotal: number;
   activeRulesChanged: number;
   profilesTotal: number;
@@ -41,9 +65,44 @@ export interface SwitchProxyPreview {
   totalChanges: number;
 }
 
+
 function hasProxyKey(config: AppConfig, key: string): boolean {
   return Boolean(key) && Object.prototype.hasOwnProperty.call(config.proxies || {}, key);
 }
+
+
+export function resolveExistingProxyKey(
+  config: AppConfig,
+  rawKey: string | undefined
+): string | null {
+  if (!rawKey) return null;
+  if (hasProxyKey(config, rawKey)) {
+    return rawKey;
+  }
+  const trimmed = rawKey.trim();
+  if (trimmed && hasProxyKey(config, trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+
+export function resolveEffectiveSystemDNSProxy(config: AppConfig): EffectiveSystemDNSProxy {
+  const explicitKey = resolveExistingProxyKey(config, config.system_dns_proxy);
+  if (explicitKey !== null) {
+    return { key: explicitKey, source: 'explicit' };
+  }
+  const defaultKey = resolveExistingProxyKey(config, config.default_proxy);
+  if (defaultKey !== null) {
+    return { key: defaultKey, source: 'default_proxy' };
+  }
+  const keys = Object.keys(config.proxies || {}).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (keys.length > 0) {
+    return { key: keys[0], source: 'first_proxy' };
+  }
+  return { key: '', source: 'none' };
+}
+
 
 function cloneRule(rule: Rule, nextProxy?: string): Rule {
   const cloned: Rule = {
@@ -57,10 +116,12 @@ function cloneRule(rule: Rule, nextProxy?: string): Rule {
   return cloned;
 }
 
+
 function shouldUpdateDefaultProxyField(action: string | undefined, currentProxy: string | undefined): boolean {
   if (action === 'proxy') return true;
   return Boolean(currentProxy && currentProxy.trim() !== '');
 }
+
 
 export function normalizeSwitchProxyOptions(
   options?: Partial<SwitchProxyOptions>
@@ -70,19 +131,34 @@ export function normalizeSwitchProxyOptions(
     includeActiveRules: options?.includeActiveRules ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeActiveRules,
     includeSystemDNS: options?.includeSystemDNS ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeSystemDNS,
     includeAllProfiles: options?.includeAllProfiles ?? DEFAULT_SWITCH_PROXY_OPTIONS.includeAllProfiles,
+    systemDNSAutoStrategy:
+      options?.systemDNSAutoStrategy === 'follow_default' ? 'follow_default' : 'keep_current',
   };
 }
 
+
 export function getProxyUsageSummary(config: AppConfig, proxyKey: string): ProxyUsageSummary {
   const isDefaultProxy = config.default_action === 'proxy' && config.default_proxy === proxyKey;
-  const isSystemDNSProxy = config.system_dns_proxy === proxyKey;
+  const explicitSystemDNSKey = resolveExistingProxyKey(config, config.system_dns_proxy);
+  const isExplicitSystemDNSProxy =
+    config.system_dns_proxy === proxyKey ||
+    (explicitSystemDNSKey !== null && explicitSystemDNSKey === proxyKey);
+  const systemDNSActive = Boolean(config.system_dns_mode && config.system_dns_mode !== 'off');
+  const effectiveSystemDNS = resolveEffectiveSystemDNSProxy(config);
+  const isSystemDNSAutoEffective =
+    systemDNSActive && explicitSystemDNSKey === null && effectiveSystemDNS.key === proxyKey;
+  const isSystemDNSProxy = isExplicitSystemDNSProxy || isSystemDNSAutoEffective;
+
+
   const activeRuleCount = (config.rules || []).filter(
     (r) => r.action === 'proxy' && r.proxy === proxyKey
   ).length;
 
+
   let profileCount = 0;
   let profileDefaultCount = 0;
   let profileRuleCount = 0;
+
 
   for (const prof of config.profiles || []) {
     const defHit = prof.default_action === 'proxy' && prof.default_proxy === proxyKey;
@@ -94,6 +170,7 @@ export function getProxyUsageSummary(config: AppConfig, proxyKey: string): Proxy
     if (defHit || ruleHits > 0) profileCount += 1;
   }
 
+
   const totalReferences =
     (isDefaultProxy ? 1 : 0) +
     (isSystemDNSProxy ? 1 : 0) +
@@ -101,9 +178,11 @@ export function getProxyUsageSummary(config: AppConfig, proxyKey: string): Proxy
     profileDefaultCount +
     profileRuleCount;
 
+
   return {
     isDefaultProxy,
     isSystemDNSProxy,
+    isSystemDNSAutoEffective,
     activeRuleCount,
     profileCount,
     profileDefaultCount,
@@ -112,17 +191,20 @@ export function getProxyUsageSummary(config: AppConfig, proxyKey: string): Proxy
   };
 }
 
+
 export function applySwitchProxy(
   config: AppConfig,
   targetKey: string,
   options?: Partial<SwitchProxyOptions>
 ): { nextConfig: AppConfig; preview: SwitchProxyPreview } {
-  const key = targetKey.trim();
-  if (!hasProxyKey(config, key)) {
+  const key = resolveExistingProxyKey(config, targetKey);
+  if (key === null) {
     throw new Error(`目标代理「${targetKey}」不存在，无法切换`);
   }
 
+
   const opts = normalizeSwitchProxyOptions(options);
+
 
   const prevDefaultProxy = config.default_proxy || '';
   const defaultProxyApplicable = shouldUpdateDefaultProxyField(config.default_action, config.default_proxy);
@@ -130,9 +212,53 @@ export function applySwitchProxy(
     opts.includeDefaultProxy && defaultProxyApplicable && prevDefaultProxy !== key;
   const nextDefaultProxy = defaultProxyChanged ? key : config.default_proxy;
 
+
   const prevSystemDNSProxy = config.system_dns_proxy || '';
-  const systemDNSProxyChanged = opts.includeSystemDNS && prevSystemDNSProxy !== key;
-  const nextSystemDNSProxy = systemDNSProxyChanged ? key : config.system_dns_proxy;
+  const systemDNSMode = config.system_dns_mode || 'off';
+  const beforeEff = resolveEffectiveSystemDNSProxy(config);
+  const systemDNSIsAuto = !(
+    config.system_dns_proxy && resolveExistingProxyKey(config, config.system_dns_proxy) !== null
+  );
+
+
+  let nextSystemDNSProxy = config.system_dns_proxy;
+  let systemDNSProxyChanged = false;
+  let effectiveSystemDNSBefore = beforeEff.key;
+  let effectiveSystemDNSAfter = beforeEff.key;
+  let systemDNSEffectiveChanged = false;
+  let systemDNSPinnedToPrevious = false;
+  let systemDNSAutoFollowDrift = false;
+
+
+  if (opts.includeSystemDNS) {
+    nextSystemDNSProxy = key;
+    systemDNSProxyChanged = prevSystemDNSProxy !== key;
+    effectiveSystemDNSAfter = key;
+    systemDNSEffectiveChanged = beforeEff.key !== key;
+  } else {
+    const provisionalAfter = resolveEffectiveSystemDNSProxy({
+      ...config,
+      default_proxy: nextDefaultProxy,
+    });
+    if (systemDNSIsAuto && beforeEff.key !== '' && provisionalAfter.key !== beforeEff.key) {
+      if (opts.systemDNSAutoStrategy === 'follow_default') {
+        nextSystemDNSProxy = config.system_dns_proxy;
+        effectiveSystemDNSAfter = provisionalAfter.key;
+        systemDNSEffectiveChanged = true;
+        systemDNSAutoFollowDrift = true;
+      } else {
+        nextSystemDNSProxy = beforeEff.key;
+        effectiveSystemDNSAfter = beforeEff.key;
+        systemDNSEffectiveChanged = false;
+        systemDNSPinnedToPrevious = true;
+      }
+    } else {
+      nextSystemDNSProxy = config.system_dns_proxy;
+      effectiveSystemDNSAfter = provisionalAfter.key;
+      systemDNSEffectiveChanged = beforeEff.key !== provisionalAfter.key;
+    }
+  }
+
 
   let activeProxyRulesTotal = 0;
   let activeRulesChanged = 0;
@@ -147,10 +273,12 @@ export function applySwitchProxy(
     return cloneRule(rule);
   });
 
+
   const profiles = config.profiles || [];
   let profilesChanged = 0;
   let profileDefaultsChanged = 0;
   let profileRulesChanged = 0;
+
 
   const nextProfiles: RuleProfile[] | undefined = config.profiles
     ? profiles.map((prof) => {
@@ -158,8 +286,10 @@ export function applySwitchProxy(
         const updateProfDefault = opts.includeAllProfiles || (isActiveProfile && opts.includeDefaultProxy);
         const updateProfRules = opts.includeAllProfiles || (isActiveProfile && opts.includeActiveRules);
 
+
         let profDirty = false;
         let nextProfDefault = prof.default_proxy;
+
 
         if (
           updateProfDefault &&
@@ -171,6 +301,7 @@ export function applySwitchProxy(
           profDirty = true;
         }
 
+
         const nextProfRules = (prof.rules || []).map((rule) => {
           if (updateProfRules && rule.action === 'proxy' && rule.proxy !== key) {
             profileRulesChanged += 1;
@@ -180,9 +311,11 @@ export function applySwitchProxy(
           return cloneRule(rule);
         });
 
+
         if (profDirty) {
           profilesChanged += 1;
         }
+
 
         return {
           ...prof,
@@ -192,12 +325,14 @@ export function applySwitchProxy(
       })
     : undefined;
 
+
   const totalChanges =
     (defaultProxyChanged ? 1 : 0) +
     (systemDNSProxyChanged ? 1 : 0) +
     activeRulesChanged +
     profileDefaultsChanged +
     profileRulesChanged;
+
 
   const nextConfig: AppConfig = {
     ...config,
@@ -207,6 +342,7 @@ export function applySwitchProxy(
     system_dns_proxy: nextSystemDNSProxy,
     ...(nextProfiles !== undefined ? { profiles: nextProfiles } : {}),
   };
+
 
   return {
     nextConfig,
@@ -218,6 +354,13 @@ export function applySwitchProxy(
       previousDefaultProxy: prevDefaultProxy,
       systemDNSProxyChanged,
       previousSystemDNSProxy: prevSystemDNSProxy,
+      systemDNSIsAuto,
+      systemDNSMode,
+      effectiveSystemDNSBefore,
+      effectiveSystemDNSAfter,
+      systemDNSEffectiveChanged,
+      systemDNSPinnedToPrevious,
+      systemDNSAutoFollowDrift,
       activeProxyRulesTotal,
       activeRulesChanged,
       profilesTotal: profiles.length,
@@ -229,6 +372,7 @@ export function applySwitchProxy(
   };
 }
 
+
 export function previewSwitchProxy(
   config: AppConfig,
   targetKey: string,
@@ -236,6 +380,7 @@ export function previewSwitchProxy(
 ): SwitchProxyPreview {
   return applySwitchProxy(config, targetKey, options).preview;
 }
+
 
 export function formatSwitchProxySummary(preview: SwitchProxyPreview): string {
   const parts: string[] = [];
@@ -258,8 +403,18 @@ export function formatSwitchProxySummary(preview: SwitchProxyPreview): string {
     }
     parts.push(`${preview.profilesChanged} 个配置方案（${sub.join('、')}）`);
   }
-  if (parts.length === 0) {
-    return `所有所选范围均已使用代理「${preview.targetKey}」`;
+
+
+  let dnsNote = '';
+  if (preview.systemDNSPinnedToPrevious) {
+    dnsNote = `；系统 DNS 已自动固定保持原节点「${preview.effectiveSystemDNSAfter}」`;
+  } else if (preview.systemDNSAutoFollowDrift) {
+    dnsNote = `；系统 DNS 为自动模式，将随默认代理从「${preview.effectiveSystemDNSBefore}」变为「${preview.effectiveSystemDNSAfter}」`;
   }
-  return `已一键切换至代理「${preview.targetKey}」（已更新：${parts.join('、')}）`;
+
+
+  if (parts.length === 0) {
+    return `所有所选范围均已使用代理「${preview.targetKey}」${dnsNote}`;
+  }
+  return `已一键切换至代理「${preview.targetKey}」（已更新：${parts.join('、')}${dnsNote}）`;
 }
