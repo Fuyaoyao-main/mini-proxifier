@@ -216,8 +216,8 @@ type notifySession interface {
 
 type winRegistryOps struct{}
 
-func (winRegistryOps) Query() (State, error)      { return Query() }
-func (winRegistryOps) SetEnabled(en bool) error   { return SetEnabled(en) }
+func (winRegistryOps) Query() (State, error)    { return Query() }
+func (winRegistryOps) SetEnabled(en bool) error { return SetEnabled(en) }
 func (winRegistryOps) OpenNotify() (notifySession, error) {
 	hKey, err := openInternetSettings(keyQueryValue | keyNotify)
 	if err != nil {
@@ -311,6 +311,13 @@ type watcherRun struct {
 	errMsg string
 }
 
+type restoreOutcome struct {
+	restored       bool
+	conflict       bool
+	conflictDetail string
+	err            error
+}
+
 // Guard keeps Windows HKCU manual proxy switch (ProxyEnable) disabled while active
 // using zero-polling RegNotifyChangeKeyValue notifications.
 // Restore responsibility is tracked independently from watcher liveness so watcher
@@ -325,6 +332,7 @@ type Guard struct {
 	modifiedByUs    bool
 	origServer      string
 	restoreOnStop   bool
+	sessionEnded    bool
 	lastError       string
 	lastConflict    string
 	activeRun       *watcherRun
@@ -384,7 +392,7 @@ func (g *Guard) SetRestoreOnStop(restore bool) {
 
 // Start prepares and arms the registry notification watcher BEFORE modifying ProxyEnable.
 // If any preparation step fails or the watcher exits before startup commits, Windows settings
-// are left untouched (or rolled back) and an error is returned.
+// are left untouched (or safely rolled back) and an error is returned.
 func (g *Guard) Start(restoreOnStop bool) error {
 	g.ctrlMu.Lock()
 	err, notify := g.startLocked(restoreOnStop)
@@ -401,6 +409,11 @@ func (g *Guard) startLocked(restoreOnStop bool) (error, bool) {
 		g.restoreOnStop = restoreOnStop
 		g.mu.Unlock()
 		return nil, false
+	}
+	if g.sessionEnded {
+		g.modifiedByUs = false
+		g.origServer = ""
+		g.sessionEnded = false
 	}
 	g.restoreOnStop = restoreOnStop
 	g.lastError = ""
@@ -481,13 +494,17 @@ func (g *Guard) startLocked(restoreOnStop bool) (error, bool) {
 		}
 
 		if modifiedNow {
-			if rbErr := g.ops.SetEnabled(true); rbErr != nil {
+			out := g.safeRestoreProxyEnable(st.Server, true)
+			if out.err != nil {
 				g.mu.Lock()
 				g.modifiedByUs = true
 				g.origServer = st.Server
-				g.lastError = joinErr(deadMsg, fmt.Sprintf("failed to rollback ProxyEnable after watcher startup exit: %v", rbErr))
+				g.lastError = joinErr(deadMsg, fmt.Sprintf("rollback failed: %v", out.err))
 				g.mu.Unlock()
-				return fmt.Errorf("system proxy registry watcher exited during startup (%s); rollback failed: %w", deadMsg, rbErr), true
+				return fmt.Errorf("system proxy registry watcher exited during startup (%s); rollback failed: %w", deadMsg, out.err), true
+			}
+			if out.conflict {
+				return fmt.Errorf("system proxy registry watcher exited during startup (%s); %s", deadMsg, out.conflictDetail), true
 			}
 		}
 		return fmt.Errorf("system proxy registry watcher exited during startup: %s", deadMsg), true
@@ -523,6 +540,82 @@ func (g *Guard) setError(msg string) {
 	if g.onChange != nil {
 		g.onChange()
 	}
+}
+
+// safeRestoreProxyEnable verifies the current Windows proxy state before re-enabling
+// ProxyEnable so neither stopLocked nor startLocked rollback ever blindly enables a
+// different or cleared ProxyServer owned by another application.
+func (g *Guard) safeRestoreProxyEnable(origServer string, rollback bool) restoreOutcome {
+	action := "restore"
+	if rollback {
+		action = "rollback"
+	}
+
+	cur, qErr := g.ops.Query()
+	if qErr != nil {
+		return restoreOutcome{
+			err: fmt.Errorf("failed to verify current Windows proxy state before %s: %w", action, qErr),
+		}
+	}
+
+	if cur.Enabled {
+		// Already enabled externally; do not overwrite.
+		out := restoreOutcome{restored: true}
+		if cur.Server != origServer {
+			out.conflict = true
+			if cur.Server == "" {
+				out.conflictDetail = fmt.Sprintf("Windows ProxyServer was cleared externally (was %q)", origServer)
+			} else {
+				out.conflictDetail = fmt.Sprintf("Windows ProxyServer changed externally from %q to %q", origServer, cur.Server)
+			}
+		}
+		g.mu.Lock()
+		if out.conflict {
+			g.lastConflict = out.conflictDetail
+		}
+		g.modifiedByUs = false
+		g.origServer = ""
+		g.mu.Unlock()
+		return out
+	}
+
+	if cur.Server != origServer {
+		// Concurrent external client changed or cleared ProxyServer; do not blindly enable it.
+		var detail string
+		if cur.Server == "" {
+			detail = fmt.Sprintf("Skipped auto-%s of ProxyEnable because ProxyServer was cleared externally (was %q)", action, origServer)
+		} else {
+			detail = fmt.Sprintf("Skipped auto-%s of ProxyEnable because ProxyServer changed externally from %q to %q", action, origServer, cur.Server)
+		}
+		log.Printf("[WARN]  %s", detail)
+		g.mu.Lock()
+		g.lastConflict = detail
+		g.modifiedByUs = false
+		g.origServer = ""
+		g.mu.Unlock()
+		return restoreOutcome{
+			restored:       false,
+			conflict:       true,
+			conflictDetail: detail,
+		}
+	}
+
+	if err := g.ops.SetEnabled(true); err != nil {
+		return restoreOutcome{
+			err: fmt.Errorf("failed to %s Windows ProxyEnable: %w", action, err),
+		}
+	}
+
+	g.mu.Lock()
+	g.modifiedByUs = false
+	g.origServer = ""
+	g.mu.Unlock()
+	if rollback {
+		log.Printf("[WARN]  Rolled back Windows manual ProxyEnable state (enabled) after watcher startup exit")
+	} else {
+		log.Printf("[STOP]  Restored previous Windows manual ProxyEnable state (enabled)")
+	}
+	return restoreOutcome{restored: true}
 }
 
 func (g *Guard) watchLoop(run *watcherRun, initialArmCh chan<- error) {
@@ -628,10 +721,15 @@ func (g *Guard) stopLocked() StopResult {
 	hadWatcher := g.watcherAlive || sess != nil
 	shouldRestore := g.restoreOnStop && g.modifiedByUs
 	origServer := g.origServer
+	if !g.restoreOnStop {
+		g.modifiedByUs = false
+		g.origServer = ""
+	}
 	g.watcherAlive = false
 	g.activeRun = nil
 	g.session = nil
 	g.doneCh = nil
+	g.sessionEnded = true
 	g.mu.Unlock()
 
 	res := StopResult{WatcherStopped: true}
@@ -654,55 +752,14 @@ func (g *Guard) stopLocked() StopResult {
 
 	if shouldRestore {
 		res.RestoreAttempted = true
-		cur, qErr := g.ops.Query()
-		if qErr != nil {
-			errMsg := fmt.Sprintf("failed to verify current Windows proxy state before restore: %v", qErr)
-			res.Error = joinErr(res.Error, errMsg)
+		out := g.safeRestoreProxyEnable(origServer, false)
+		res.Restored = out.restored
+		res.Conflict = out.conflict
+		res.ConflictDetail = out.conflictDetail
+		if out.err != nil {
+			res.Error = joinErr(res.Error, out.err.Error())
+			log.Printf("[WARN]  %s", out.err.Error())
 			g.recordError(res.Error)
-		} else if cur.Enabled {
-			// Already enabled externally; do not overwrite.
-			res.Restored = true
-			if cur.Server != origServer {
-				res.Conflict = true
-				if cur.Server == "" {
-					res.ConflictDetail = fmt.Sprintf("Windows ProxyServer was cleared externally (was %q)", origServer)
-				} else {
-					res.ConflictDetail = fmt.Sprintf("Windows ProxyServer changed externally from %q to %q", origServer, cur.Server)
-				}
-				g.mu.Lock()
-				g.lastConflict = res.ConflictDetail
-				g.mu.Unlock()
-			}
-			g.mu.Lock()
-			g.modifiedByUs = false
-			g.mu.Unlock()
-		} else if cur.Server != origServer {
-			// Concurrent external client changed or cleared ProxyServer while we were running; do not blindly enable it.
-			res.Conflict = true
-			res.Restored = false
-			if cur.Server == "" {
-				res.ConflictDetail = fmt.Sprintf("Skipped auto-restore of ProxyEnable because ProxyServer was cleared externally (was %q)", origServer)
-			} else {
-				res.ConflictDetail = fmt.Sprintf("Skipped auto-restore of ProxyEnable because ProxyServer changed externally from %q to %q", origServer, cur.Server)
-			}
-			log.Printf("[WARN]  %s", res.ConflictDetail)
-			g.mu.Lock()
-			g.lastConflict = res.ConflictDetail
-			g.modifiedByUs = false
-			g.mu.Unlock()
-		} else {
-			if err := g.ops.SetEnabled(true); err != nil {
-				errMsg := fmt.Sprintf("failed to restore Windows ProxyEnable: %v", err)
-				res.Error = joinErr(res.Error, errMsg)
-				log.Printf("[WARN]  %s", errMsg)
-				g.recordError(res.Error)
-			} else {
-				res.Restored = true
-				g.mu.Lock()
-				g.modifiedByUs = false
-				g.mu.Unlock()
-				log.Printf("[STOP]  Restored previous Windows manual ProxyEnable state (enabled)")
-			}
 		}
 	}
 

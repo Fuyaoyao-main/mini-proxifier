@@ -65,15 +65,22 @@ func RegisterCloseHandler(onShutdown func()) {
 	_, _, _ = procSetConsoleCtrlHdlr.Call(cb, 1)
 }
 
+type logItem struct {
+	seq       uint64
+	raw       string
+	disk      string
+	writeDisk bool
+}
+
 // SafeAsyncLogger provides a close-safe, non-blocking, size-rotating async logger
 // that never panics when late goroutines log during shutdown and defaults to not
 // persisting per-connection destination hostnames to disk unless explicitly enabled.
 type SafeAsyncLogger struct {
-	logPath    string
-	maxBytes   int64
-	sink       io.Writer
-	ch         chan string
-	done       chan struct{}
+	logPath  string
+	maxBytes int64
+	sink     io.Writer
+	ch       chan logItem
+	done     chan struct{}
 
 	sendMu    sync.RWMutex
 	closed    bool
@@ -86,6 +93,10 @@ type SafeAsyncLogger struct {
 	persistDetails    atomic.Bool
 	diagnosticUntilMs atomic.Int64
 	processed         atomic.Int64
+
+	seq          atomic.Uint64
+	diskDropUpTo atomic.Uint64
+	sinkDropUpTo atomic.Uint64
 }
 
 func NewSafeAsyncLogger(logPath string, sink io.Writer, maxBytes int64) *SafeAsyncLogger {
@@ -96,7 +107,7 @@ func NewSafeAsyncLogger(logPath string, sink io.Writer, maxBytes int64) *SafeAsy
 		logPath:  logPath,
 		maxBytes: maxBytes,
 		sink:     sink,
-		ch:       make(chan string, 2048),
+		ch:       make(chan logItem, 2048),
 		done:     make(chan struct{}),
 	}
 	if logPath != "" {
@@ -217,12 +228,36 @@ func sanitizeErrTail(tail string) string {
 	return tail
 }
 
+func advanceAtomicMax(target *atomic.Uint64, val uint64) {
+	for {
+		cur := target.Load()
+		if val <= cur {
+			return
+		}
+		if target.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
 func (l *SafeAsyncLogger) Write(p []byte) (int, error) {
 	msg := string(p)
 	l.sendMu.RLock()
 	if !l.closed {
+		seq := l.seq.Add(1)
+		var diskMsg string
+		var writeDisk bool
+		if l.logPath != "" {
+			diskMsg, writeDisk = l.formatForDisk(msg)
+		}
+		item := logItem{
+			seq:       seq,
+			raw:       msg,
+			disk:      diskMsg,
+			writeDisk: writeDisk,
+		}
 		select {
-		case l.ch <- msg:
+		case l.ch <- item:
 		default:
 			// Never block packet processing loops if disk or stdout stalls.
 		}
@@ -233,14 +268,12 @@ func (l *SafeAsyncLogger) Write(p []byte) (int, error) {
 
 func (l *SafeAsyncLogger) loop() {
 	defer close(l.done)
-	for msg := range l.ch {
-		if l.sink != nil {
-			_, _ = io.WriteString(l.sink, msg)
+	for item := range l.ch {
+		if l.sink != nil && item.seq > l.sinkDropUpTo.Load() {
+			_, _ = io.WriteString(l.sink, item.raw)
 		}
-		if l.logPath != "" {
-			if diskMsg, ok := l.formatForDisk(msg); ok {
-				l.writeDisk(diskMsg)
-			}
+		if l.logPath != "" && item.writeDisk {
+			l.writeDisk(item)
 		}
 		l.processed.Add(1)
 	}
@@ -253,16 +286,19 @@ func (l *SafeAsyncLogger) loop() {
 	l.fileMu.Unlock()
 }
 
-func (l *SafeAsyncLogger) writeDisk(msg string) {
+func (l *SafeAsyncLogger) writeDisk(item logItem) {
 	l.fileMu.Lock()
 	defer l.fileMu.Unlock()
+	if item.seq <= l.diskDropUpTo.Load() {
+		return
+	}
 	if l.file == nil {
 		l.openFileLocked()
 		if l.file == nil {
 			return
 		}
 	}
-	if l.writtenSize+int64(len(msg)) > l.maxBytes {
+	if l.writtenSize+int64(len(item.disk)) > l.maxBytes {
 		_ = l.file.Sync()
 		_ = l.file.Close()
 		l.file = nil
@@ -275,19 +311,26 @@ func (l *SafeAsyncLogger) writeDisk(msg string) {
 			return
 		}
 	}
-	n, err := io.WriteString(l.file, msg)
+	n, err := io.WriteString(l.file, item.disk)
 	if err == nil {
 		l.writtenSize += int64(n)
 	}
 }
 
-// ClearDiskLog removes the active disk log and rotated backup safely while the logger is running.
+// ClearDiskLog removes the active disk log and rotated backup safely while the logger is running
+// and advances the disk drop watermark so already-queued entries never recreate or repopulate it.
 func (l *SafeAsyncLogger) ClearDiskLog() error {
 	if l.logPath == "" {
 		return nil
 	}
 	l.fileMu.Lock()
 	defer l.fileMu.Unlock()
+
+	l.sendMu.Lock()
+	cutoff := l.seq.Load()
+	advanceAtomicMax(&l.diskDropUpTo, cutoff)
+	l.sendMu.Unlock()
+
 	if l.file != nil {
 		_ = l.file.Close()
 		l.file = nil
@@ -301,6 +344,15 @@ func (l *SafeAsyncLogger) ClearDiskLog() error {
 	_ = os.Remove(l.logPath + ".1")
 	l.writtenSize = 0
 	return nil
+}
+
+// DropQueuedSinkLogs advances the in-memory sink drop watermark to the latest sequence number
+// so entries already queued before an in-memory log clear are not written to the sink.
+func (l *SafeAsyncLogger) DropQueuedSinkLogs() {
+	l.sendMu.Lock()
+	cutoff := l.seq.Load()
+	advanceAtomicMax(&l.sinkDropUpTo, cutoff)
+	l.sendMu.Unlock()
 }
 
 // Close flushes queued logs and marks the logger closed so subsequent writes become safe no-ops.

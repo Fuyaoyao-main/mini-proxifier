@@ -2,6 +2,7 @@ package sysproxy
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,19 +17,19 @@ func TestQueryDoesNotFail(t *testing.T) {
 }
 
 type fakeRegOps struct {
-	mu           sync.Mutex
-	state        State
-	queryErr     error
-	setErr       error
-	openErr      error
-	armErr       error
-	rearmErr     error
-	armCount     int
-	setCalls     []bool
-	hangStop     bool
-	notifyCh     chan struct{}
-	stopCh       chan struct{}
-	sessionOpen  bool
+	mu          sync.Mutex
+	state       State
+	queryErr    error
+	setErr      error
+	openErr     error
+	armErr      error
+	rearmErr    error
+	armCount    int
+	setCalls    []bool
+	hangStop    bool
+	notifyCh    chan struct{}
+	stopCh      chan struct{}
+	sessionOpen bool
 }
 
 func newFakeRegOps(initial State) *fakeRegOps {
@@ -277,4 +278,201 @@ func TestGuardStopSkipsRestoreWhenProxyServerClearedExternally(t *testing.T) {
 	if !res.Conflict || res.Restored || ops.state.Enabled {
 		t.Fatalf("external ProxyServer clear should report conflict and skip restore: res=%+v enabled=%v", res, ops.state.Enabled)
 	}
+}
+
+type controlledFailSession struct {
+	failCh chan struct{}
+	done   chan struct{}
+	once   sync.Once
+}
+
+func newControlledFailSession() *controlledFailSession {
+	return &controlledFailSession{
+		failCh: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+func (s *controlledFailSession) triggerFail() {
+	s.once.Do(func() {
+		close(s.failCh)
+	})
+}
+
+func (s *controlledFailSession) Arm() error { return nil }
+func (s *controlledFailSession) Wait() (bool, bool, error) {
+	<-s.failCh
+	return false, false, errors.New("simulated watcher exit after SetEnabled(false)")
+}
+func (s *controlledFailSession) SignalStop() { s.triggerFail() }
+func (s *controlledFailSession) Close()      { close(s.done) }
+
+type startupConflictRegOps struct {
+	*fakeRegOps
+	sess      *controlledFailSession
+	newServer string
+}
+
+func (r *startupConflictRegOps) OpenNotify() (notifySession, error) { return r.sess, nil }
+func (r *startupConflictRegOps) SetEnabled(en bool) error {
+	if err := r.fakeRegOps.SetEnabled(en); err != nil {
+		return err
+	}
+	if !en {
+		// Simulate an external application changing or clearing ProxyServer after
+		// SetEnabled(false), then force the watcher to exit before Start commits.
+		r.mu.Lock()
+		r.state.Server = r.newServer
+		r.mu.Unlock()
+		r.sess.triggerFail()
+		select {
+		case <-r.sess.done:
+		case <-time.After(time.Second):
+			return errors.New("watcher did not exit before startup commit")
+		}
+	}
+	return nil
+}
+
+func TestGuardStartupRollbackSkipsRestoreOnExternalProxyServerConflict(t *testing.T) {
+	cases := []struct {
+		name      string
+		newServer string
+	}{
+		{name: "external_server_changed", newServer: "127.0.0.1:10809"},
+		{name: "external_server_cleared", newServer: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := &startupConflictRegOps{
+				fakeRegOps: newFakeRegOps(State{Enabled: true, Server: "127.0.0.1:7890"}),
+				sess:       newControlledFailSession(),
+				newServer:  tc.newServer,
+			}
+			g := newGuardWithOps(ops, nil, 0, 100*time.Millisecond)
+
+			err := g.Start(true)
+			if err == nil {
+				t.Fatal("expected Start to return an error when watcher exits before commit")
+			}
+			if g.IsActive() {
+				t.Fatal("expected IsActive() == false after startup failure")
+			}
+			ops.mu.Lock()
+			enabled := ops.state.Enabled
+			setCalls := append([]bool(nil), ops.setCalls...)
+			ops.mu.Unlock()
+			if enabled {
+				t.Fatalf("rollback blindly re-enabled ProxyEnable for modified server %q", tc.newServer)
+			}
+			if len(setCalls) != 1 || setCalls[0] {
+				t.Fatalf("expected only SetEnabled(false) without SetEnabled(true), got setCalls=%v", setCalls)
+			}
+			conflict := g.LastConflict()
+			if conflict == "" {
+				t.Fatal("expected LastConflict() to be non-empty on rollback conflict")
+			}
+			if !strings.Contains(err.Error(), conflict) {
+				t.Fatalf("expected Start error %q to include conflict detail %q", err.Error(), conflict)
+			}
+			if g.HasPendingRestore() {
+				t.Fatal("expected HasPendingRestore() == false after rollback conflict")
+			}
+		})
+	}
+}
+
+func TestGuardCrossSessionRestoreIsolation(t *testing.T) {
+	t.Run("start_false_does_not_leak_to_next_session", func(t *testing.T) {
+		ops := newFakeRegOps(State{Enabled: true, Server: "127.0.0.1:7890"})
+		g := newGuardWithOps(ops, nil, 0, 100*time.Millisecond)
+
+		if err := g.Start(false); err != nil {
+			t.Fatalf("session 1 Start(false) failed: %v", err)
+		}
+		if ops.state.Enabled {
+			t.Fatal("expected ProxyEnable disabled in session 1")
+		}
+		res1 := g.Stop()
+		if res1.RestoreAttempted || res1.Restored || ops.state.Enabled {
+			t.Fatalf("session 1 Stop should not restore when restoreOnStop=false: res=%+v enabled=%v", res1, ops.state.Enabled)
+		}
+		if g.HasPendingRestore() {
+			t.Fatal("session 1 Stop with restoreOnStop=false leaked pending restore state")
+		}
+
+		// Session 2 starts with ProxyEnable already false.
+		if err := g.Start(true); err != nil {
+			t.Fatalf("session 2 Start(true) failed: %v", err)
+		}
+		if g.HasPendingRestore() {
+			t.Fatal("session 2 should not have pending restore when ProxyEnable was already off")
+		}
+		res2 := g.Stop()
+		if res2.RestoreAttempted || res2.Restored || ops.state.Enabled {
+			t.Fatalf("session 2 Stop erroneously enabled ProxyEnable: res=%+v enabled=%v", res2, ops.state.Enabled)
+		}
+	})
+
+	t.Run("set_restore_on_stop_false_does_not_leak_to_next_session", func(t *testing.T) {
+		ops := newFakeRegOps(State{Enabled: true, Server: "127.0.0.1:7890"})
+		g := newGuardWithOps(ops, nil, 0, 100*time.Millisecond)
+
+		if err := g.Start(true); err != nil {
+			t.Fatalf("session 1 Start(true) failed: %v", err)
+		}
+		g.SetRestoreOnStop(false)
+		res1 := g.Stop()
+		if res1.RestoreAttempted || res1.Restored || ops.state.Enabled {
+			t.Fatalf("session 1 Stop should not restore after SetRestoreOnStop(false): res=%+v enabled=%v", res1, ops.state.Enabled)
+		}
+		if g.HasPendingRestore() {
+			t.Fatal("session 1 Stop after SetRestoreOnStop(false) leaked pending restore state")
+		}
+
+		if err := g.Start(true); err != nil {
+			t.Fatalf("session 2 Start(true) failed: %v", err)
+		}
+		res2 := g.Stop()
+		if res2.RestoreAttempted || res2.Restored || ops.state.Enabled {
+			t.Fatalf("session 2 Stop erroneously enabled ProxyEnable: res=%+v enabled=%v", res2, ops.state.Enabled)
+		}
+	})
+
+	t.Run("failed_restore_in_session1_does_not_leak_to_session2", func(t *testing.T) {
+		ops := newFakeRegOps(State{Enabled: true, Server: "127.0.0.1:7890"})
+		g := newGuardWithOps(ops, nil, 0, 100*time.Millisecond)
+
+		if err := g.Start(true); err != nil {
+			t.Fatalf("session 1 Start(true) failed: %v", err)
+		}
+		ops.mu.Lock()
+		ops.setErr = errors.New("simulated registry write failure on restore")
+		ops.mu.Unlock()
+
+		res1 := g.Stop()
+		if !res1.RestoreAttempted || res1.Restored || res1.Error == "" {
+			t.Fatalf("expected session 1 Stop restore failure, got %+v", res1)
+		}
+		if ops.state.Enabled {
+			t.Fatal("expected ProxyEnable to remain false after failed restore")
+		}
+
+		// Clear injected write error before session 2 starts (ProxyEnable is currently off).
+		ops.mu.Lock()
+		ops.setErr = nil
+		ops.mu.Unlock()
+
+		if err := g.Start(true); err != nil {
+			t.Fatalf("session 2 Start(true) failed: %v", err)
+		}
+		if g.HasPendingRestore() {
+			t.Fatal("session 2 inherited stale restore responsibility from session 1")
+		}
+		res2 := g.Stop()
+		if res2.RestoreAttempted || res2.Restored || ops.state.Enabled {
+			t.Fatalf("session 2 Stop erroneously enabled ProxyEnable using stale session 1 state: res=%+v enabled=%v", res2, ops.state.Enabled)
+		}
+	})
 }

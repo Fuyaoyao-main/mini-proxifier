@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -132,5 +133,226 @@ func TestSafeAsyncLoggerRedactsConnectionErrorAndWarnTargetsByDefault(t *testing
 		if !strings.Contains(disk, required) {
 			t.Errorf("expected diagnostic reason %q to be preserved on disk, got:\n%s", required, disk)
 		}
+	}
+}
+
+// blockingSink deterministically blocks the logger's consumer goroutine on its first Write
+// so subsequent Write calls remain buffered in SafeAsyncLogger.ch without relying on sleeps.
+type blockingSink struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	entered  chan struct{}
+	release  chan struct{}
+	notifyCh chan struct{}
+	blockOne sync.Once
+	relOnce  sync.Once
+}
+
+func newBlockingSink() *blockingSink {
+	return &blockingSink{
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		notifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (s *blockingSink) Write(p []byte) (int, error) {
+	s.blockOne.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	s.mu.Lock()
+	n, err := s.buf.Write(p)
+	s.mu.Unlock()
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (s *blockingSink) Release() {
+	s.relOnce.Do(func() {
+		close(s.release)
+	})
+}
+
+func (s *blockingSink) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func (s *blockingSink) WaitForSubstring(sub string, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		if strings.Contains(s.String(), sub) {
+			return true
+		}
+		select {
+		case <-s.notifyCh:
+		case <-timer.C:
+			return strings.Contains(s.String(), sub)
+		}
+	}
+}
+
+func TestSafeAsyncLoggerDiagnosticModeNotRetroactive(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "diag-non-retroactive.log")
+	sink := newBlockingSink()
+	logger := NewSafeAsyncLogger(logPath, sink, 8192)
+	defer func() {
+		sink.Release()
+		logger.Close()
+	}()
+
+	// Block the consumer goroutine inside sink.Write so subsequent entries stay queued in logger.ch.
+	_, _ = logger.Write([]byte("[READY] blocker-entry\n"))
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for logger loop to enter blocking sink")
+	}
+
+	// Enqueue sensitive records while diagnostic persistence is OFF.
+	_, _ = logger.Write([]byte("[PROXY] curl.exe -> pre-diag-proxy.example.test:443\n"))
+	_, _ = logger.Write([]byte("[DNS]   curl.exe -> pre-diag-dns.example.test (A)\n"))
+	_, _ = logger.Write([]byte("[ERROR]  curl.exe (PID 1) -> pre-diag-err.example.test:443 via local_socks5 failed: i/o timeout\n"))
+
+	// Enable diagnostic persistence BEFORE releasing the queued entries.
+	logger.SetPersistConnectionDetails(true, 0)
+	sink.Release()
+
+	// Write a new record AFTER enabling diagnostic persistence.
+	_, _ = logger.Write([]byte("[PROXY] curl.exe -> post-diag-proxy.example.test:443\n"))
+	logger.Close()
+
+	diskBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read disk log: %v", err)
+	}
+	disk := string(diskBytes)
+
+	for _, forbidden := range []string{
+		"pre-diag-proxy.example.test",
+		"pre-diag-dns.example.test",
+		"pre-diag-err.example.test",
+	} {
+		if strings.Contains(disk, forbidden) {
+			t.Fatalf("diagnostic mode retroactively persisted pre-enable target %q:\n%s", forbidden, disk)
+		}
+	}
+	if !strings.Contains(disk, "-> <redacted> via local_socks5 failed: i/o timeout") {
+		t.Fatalf("expected redacted pre-enable error reason to remain on disk, got:\n%s", disk)
+	}
+	if !strings.Contains(disk, "post-diag-proxy.example.test:443") {
+		t.Fatalf("expected post-enable [PROXY] record to be written to disk, got:\n%s", disk)
+	}
+}
+
+func TestSafeAsyncLoggerClearDiskLogDropsQueuedEntries(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "clear-watermark.log")
+	sink := newBlockingSink()
+	logger := NewSafeAsyncLogger(logPath, sink, 8192)
+	defer func() {
+		sink.Release()
+		logger.Close()
+	}()
+
+	// Hold consumer goroutine before it reaches writeDisk for the first entry.
+	_, _ = logger.Write([]byte("[READY] queued-before-clear-0\n"))
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for logger loop to enter blocking sink")
+	}
+
+	// Queue additional disk-eligible entries prior to ClearDiskLog.
+	_, _ = logger.Write([]byte("[READY] queued-before-clear-1\n"))
+	_, _ = logger.Write([]byte("[WARN]  queued-before-clear-2\n"))
+	_, _ = logger.Write([]byte("[ERROR] queued-before-clear-3\n"))
+
+	if err := logger.ClearDiskLog(); err != nil {
+		t.Fatalf("ClearDiskLog failed: %v", err)
+	}
+
+	// Release the consumer and enqueue a non-disk-persisted [PROXY] marker so we can
+	// deterministically observe when all pre-clear items have finished processing.
+	sink.Release()
+	_, _ = logger.Write([]byte("[PROXY] sync-after-clear-marker\n"))
+	if !sink.WaitForSubstring("sync-after-clear-marker", time.Second) {
+		t.Fatal("timed out waiting for logger loop to drain pre-clear entries")
+	}
+
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		data, _ := os.ReadFile(logPath)
+		t.Fatalf("expected disk log to stay absent after draining pre-clear entries, err=%v content=%q", err, string(data))
+	}
+
+	// New entries written after ClearDiskLog must still persist to disk normally.
+	_, _ = logger.Write([]byte("[READY] persisted-after-clear\n"))
+	logger.Close()
+
+	diskBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read disk log after post-clear write: %v", err)
+	}
+	disk := string(diskBytes)
+	if !strings.Contains(disk, "persisted-after-clear") {
+		t.Fatalf("expected post-clear entry on disk, got %q", disk)
+	}
+	for _, stale := range []string{
+		"queued-before-clear-0",
+		"queued-before-clear-1",
+		"queued-before-clear-2",
+		"queued-before-clear-3",
+	} {
+		if strings.Contains(disk, stale) {
+			t.Fatalf("stale pre-clear entry %q leaked back to disk:\n%s", stale, disk)
+		}
+	}
+}
+
+func TestSafeAsyncLoggerDropQueuedSinkLogs(t *testing.T) {
+	sink := newBlockingSink()
+	logger := NewSafeAsyncLogger("", sink, 8192)
+	defer func() {
+		sink.Release()
+		logger.Close()
+	}()
+
+	// Block consumer on the first entry so subsequent entries stay queued in logger.ch.
+	_, _ = logger.Write([]byte("[READY] sink-blocker\n"))
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for logger loop to enter blocking sink")
+	}
+
+	_, _ = logger.Write([]byte("[PROXY] queued-old-sink-1\n"))
+	_, _ = logger.Write([]byte("[PROXY] queued-old-sink-2\n"))
+	_, _ = logger.Write([]byte("[READY] queued-old-sink-3\n"))
+
+	logger.DropQueuedSinkLogs()
+	sink.Release()
+
+	_, _ = logger.Write([]byte("[READY] post-drop-new-sink\n"))
+	logger.Close()
+
+	out := sink.String()
+	for _, stale := range []string{
+		"queued-old-sink-1",
+		"queued-old-sink-2",
+		"queued-old-sink-3",
+	} {
+		if strings.Contains(out, stale) {
+			t.Fatalf("dropped queued entry %q still reached sink:\n%s", stale, out)
+		}
+	}
+	if !strings.Contains(out, "post-drop-new-sink") {
+		t.Fatalf("expected post-drop entry to reach sink, got:\n%s", out)
 	}
 }
