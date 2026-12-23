@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"net/url"
 	"sort"
 	"strings"
@@ -13,7 +14,85 @@ const (
 	dohCooldownStep1       = 15 * time.Second
 	dohCooldownStep2       = 30 * time.Second
 	dohCooldownMax         = 60 * time.Second
+
+	// DoHFailoverOff disables DoH failover completely; only the configured primary endpoint is queried.
+	DoHFailoverOff = "off"
+	// DoHFailoverSameProvider (default) restricts failover to backup endpoints operated by the same
+	// public DoH provider (e.g. cloudflare-dns.com -> 1.1.1.1 / 1.0.0.1) without crossing providers.
+	DoHFailoverSameProvider = "same_provider"
+	// DoHFailoverPublic permits failover across well-known public DoH providers when explicitly opted in.
+	DoHFailoverPublic = "public"
 )
+
+// NormalizeDoHFailoverPolicy normalizes a raw DoH failover policy string into one of
+// DoHFailoverOff, DoHFailoverSameProvider (default), or DoHFailoverPublic.
+func NormalizeDoHFailoverPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DoHFailoverOff:
+		return DoHFailoverOff
+	case DoHFailoverPublic:
+		return DoHFailoverPublic
+	case DoHFailoverSameProvider, "":
+		return DoHFailoverSameProvider
+	default:
+		return DoHFailoverSameProvider
+	}
+}
+
+// DoHQueryOutcome captures structured per-probe/query failover telemetry so startup and
+// diagnostic logs accurately distinguish healthy primary endpoints from degraded fallbacks.
+type DoHQueryOutcome struct {
+	PrimaryHost       string
+	PrimaryOK         bool
+	PrimaryInCooldown bool
+	PrimaryErr        string
+	ActualHost        string
+	ActualURL         string
+	FailoverCount     int
+	UsedFallback      bool
+	TotalDuration     time.Duration
+}
+
+// FormatDoHProbeReport formats a truthful diagnostic line describing an upstream DoH probe outcome.
+func FormatDoHProbeReport(proxyName, proxyAddr string, outcome DoHQueryOutcome, err error) string {
+	primary := strings.TrimSpace(outcome.PrimaryHost)
+	if primary == "" {
+		primary = "unknown"
+	}
+	actual := strings.TrimSpace(outcome.ActualHost)
+	if actual == "" && strings.TrimSpace(outcome.ActualURL) != "" {
+		actual = dohHostOf(outcome.ActualURL)
+	}
+	if actual == "" {
+		actual = primary
+	}
+	totalMs := outcome.TotalDuration.Milliseconds()
+
+	if err != nil {
+		return fmt.Sprintf(
+			"[WARN]  Upstream DoH probe via %q (%s) FAILED: primary=%s (available=false), failovers=%d, total=%dms, err=%v",
+			proxyName, proxyAddr, primary, outcome.FailoverCount, totalMs, err,
+		)
+	}
+	if outcome.PrimaryOK && !outcome.UsedFallback {
+		return fmt.Sprintf(
+			"[READY] Upstream DoH probe via %q (%s) OK: primary=%s (available=true), endpoint=%s, failovers=0, total=%dms",
+			proxyName, proxyAddr, primary, actual, totalMs,
+		)
+	}
+	reason := strings.TrimSpace(outcome.PrimaryErr)
+	if reason == "" {
+		if outcome.PrimaryInCooldown {
+			reason = "in_cooldown"
+		} else {
+			reason = "unavailable"
+		}
+	}
+	return fmt.Sprintf(
+		"[WARN]  Upstream DoH probe via %q (%s) DEGRADED: primary=%s (available=false, reason=%s), actual_endpoint=%s, failovers=%d, total=%dms",
+		proxyName, proxyAddr, primary, reason, actual, outcome.FailoverCount, totalMs,
+	)
+}
 
 // builtinPublicDoHFallbacks are well-known public RFC 8484 DoH resolvers used strictly
 // as failover candidates over the exact same upstream proxy (zero DNS leak).
@@ -24,14 +103,30 @@ var builtinPublicDoHFallbacks = []string{
 	"https://dns.google/dns-query",
 }
 
-var knownPublicDoHHosts = map[string]struct{}{
-	"cloudflare-dns.com": {},
-	"1.1.1.1":            {},
-	"1.0.0.1":            {},
-	"dns.google":         {},
-	"8.8.8.8":            {},
-	"8.8.4.4":            {},
-	"dns.quad9.net":      {},
+var dohProviderOfHost = map[string]string{
+	"cloudflare-dns.com": "cloudflare",
+	"1.1.1.1":            "cloudflare",
+	"1.0.0.1":            "cloudflare",
+	"dns.google":         "google",
+	"8.8.8.8":            "google",
+	"8.8.4.4":            "google",
+	"dns.quad9.net":      "quad9",
+}
+
+var sameProviderDoHFallbacks = map[string][]string{
+	"cloudflare": {
+		"https://1.1.1.1/dns-query",
+		"https://1.0.0.1/dns-query",
+		"https://cloudflare-dns.com/dns-query",
+	},
+	"google": {
+		"https://8.8.8.8/dns-query",
+		"https://8.8.4.4/dns-query",
+		"https://dns.google/dns-query",
+	},
+	"quad9": {
+		"https://dns.quad9.net/dns-query",
+	},
 }
 
 func dohHostOf(rawURL string) string {
@@ -45,29 +140,56 @@ func dohHostOf(rawURL string) string {
 	return strings.ToLower(trimmed)
 }
 
-// buildDoHCandidates returns the ordered DoH endpoints for primaryURL.
-// Built-in backup public DoH endpoints are only appended when primaryURL itself targets a
-// well-known public DoH resolver, so private/corporate custom DoH URLs never leak to third parties.
+// buildDoHCandidates returns the ordered DoH endpoints for primaryURL under the default
+// same_provider failover policy.
 func buildDoHCandidates(primaryURL string) []string {
+	return buildDoHCandidatesWithPolicy(primaryURL, DoHFailoverSameProvider)
+}
+
+// buildDoHCandidatesWithPolicy returns the ordered DoH endpoints for primaryURL honoring policy:
+//   - off: only [primary]
+//   - same_provider (default): [primary] plus backup endpoints from the same public provider only
+//   - public: [primary] plus same-provider backups and other well-known public DoH resolvers
+//
+// Private/corporate custom DoH URLs are never paired with third-party public fallbacks under any policy.
+func buildDoHCandidatesWithPolicy(primaryURL, policy string) []string {
 	primary := strings.TrimSpace(primaryURL)
 	if primary == "" {
 		return nil
 	}
-	primaryHost := dohHostOf(primary)
-	if _, isPublic := knownPublicDoHHosts[primaryHost]; !isPublic {
+	normPolicy := NormalizeDoHFailoverPolicy(policy)
+	if normPolicy == DoHFailoverOff {
 		return []string{primary}
 	}
 
-	out := make([]string, 0, len(builtinPublicDoHFallbacks)+1)
+	primaryHost := dohHostOf(primary)
+	provider, isPublic := dohProviderOfHost[primaryHost]
+	if !isPublic {
+		return []string{primary}
+	}
+
+	out := make([]string, 0, len(sameProviderDoHFallbacks[provider])+len(builtinPublicDoHFallbacks)+1)
 	seenHosts := map[string]struct{}{primaryHost: {}}
 	out = append(out, primary)
-	for _, cand := range builtinPublicDoHFallbacks {
+
+	for _, cand := range sameProviderDoHFallbacks[provider] {
 		h := dohHostOf(cand)
 		if _, dup := seenHosts[h]; dup {
 			continue
 		}
 		seenHosts[h] = struct{}{}
 		out = append(out, cand)
+	}
+
+	if normPolicy == DoHFailoverPublic {
+		for _, cand := range builtinPublicDoHFallbacks {
+			h := dohHostOf(cand)
+			if _, dup := seenHosts[h]; dup {
+				continue
+			}
+			seenHosts[h] = struct{}{}
+			out = append(out, cand)
+		}
 	}
 	return out
 }

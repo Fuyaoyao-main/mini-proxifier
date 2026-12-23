@@ -18,30 +18,67 @@ import (
 )
 
 func TestBuildDoHCandidatesPublicVsCustom(t *testing.T) {
-	pub := buildDoHCandidates("https://cloudflare-dns.com/dns-query")
-	wantPub := []string{
+	// Default policy is same_provider: Cloudflare stays within Cloudflare (no dns.google).
+	cfSame := buildDoHCandidates("https://cloudflare-dns.com/dns-query")
+	wantCFSame := []string{
 		"https://cloudflare-dns.com/dns-query",
 		"https://1.1.1.1/dns-query",
-		"https://dns.google/dns-query",
+		"https://1.0.0.1/dns-query",
 	}
-	if !reflect.DeepEqual(pub, wantPub) {
-		t.Fatalf("public candidates mismatch: got %v want %v", pub, wantPub)
+	if !reflect.DeepEqual(cfSame, wantCFSame) {
+		t.Fatalf("cloudflare same_provider candidates mismatch: got %v want %v", cfSame, wantCFSame)
 	}
 
-	g := buildDoHCandidates("https://dns.google/dns-query")
-	wantG := []string{
+	// Off policy: primary only.
+	cfOff := buildDoHCandidatesWithPolicy("https://cloudflare-dns.com/dns-query", DoHFailoverOff)
+	wantCFOff := []string{"https://cloudflare-dns.com/dns-query"}
+	if !reflect.DeepEqual(cfOff, wantCFOff) {
+		t.Fatalf("cloudflare off candidates mismatch: got %v want %v", cfOff, wantCFOff)
+	}
+
+	// Public policy: allows cross-provider failover to dns.google.
+	cfPub := buildDoHCandidatesWithPolicy("https://cloudflare-dns.com/dns-query", DoHFailoverPublic)
+	wantCFPub := []string{
+		"https://cloudflare-dns.com/dns-query",
+		"https://1.1.1.1/dns-query",
+		"https://1.0.0.1/dns-query",
 		"https://dns.google/dns-query",
+	}
+	if !reflect.DeepEqual(cfPub, wantCFPub) {
+		t.Fatalf("cloudflare public candidates mismatch: got %v want %v", cfPub, wantCFPub)
+	}
+
+	// Google under same_provider stays within Google (no Cloudflare).
+	gSame := buildDoHCandidates("https://dns.google/dns-query")
+	wantGSame := []string{
+		"https://dns.google/dns-query",
+		"https://8.8.8.8/dns-query",
+		"https://8.8.4.4/dns-query",
+	}
+	if !reflect.DeepEqual(gSame, wantGSame) {
+		t.Fatalf("dns.google same_provider candidates mismatch: got %v want %v", gSame, wantGSame)
+	}
+
+	// Google under public allows cross-provider failover to Cloudflare.
+	gPub := buildDoHCandidatesWithPolicy("https://dns.google/dns-query", DoHFailoverPublic)
+	wantGPub := []string{
+		"https://dns.google/dns-query",
+		"https://8.8.8.8/dns-query",
+		"https://8.8.4.4/dns-query",
 		"https://cloudflare-dns.com/dns-query",
 		"https://1.1.1.1/dns-query",
 	}
-	if !reflect.DeepEqual(g, wantG) {
-		t.Fatalf("dns.google candidates mismatch: got %v want %v", g, wantG)
+	if !reflect.DeepEqual(gPub, wantGPub) {
+		t.Fatalf("dns.google public candidates mismatch: got %v want %v", gPub, wantGPub)
 	}
 
-	custom := buildDoHCandidates("https://dns.corp.internal/dns-query")
+	// Custom/private DoH URLs must NEVER append third-party public fallbacks under any policy.
 	wantCustom := []string{"https://dns.corp.internal/dns-query"}
-	if !reflect.DeepEqual(custom, wantCustom) {
-		t.Fatalf("custom DoH URL must NOT append public third-party fallbacks: got %v", custom)
+	for _, policy := range []string{DoHFailoverOff, DoHFailoverSameProvider, DoHFailoverPublic} {
+		custom := buildDoHCandidatesWithPolicy("https://dns.corp.internal/dns-query", policy)
+		if !reflect.DeepEqual(custom, wantCustom) {
+			t.Fatalf("custom DoH URL under policy %q must NOT append public fallbacks: got %v", policy, custom)
+		}
 	}
 }
 

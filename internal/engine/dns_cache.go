@@ -18,6 +18,9 @@ type dnsCacheKey struct {
 	ProxyKey string
 	QName    string
 	QType    uint16
+	CD       bool
+	AD       bool
+	DO       bool
 }
 
 type dnsCacheEntry struct {
@@ -25,12 +28,14 @@ type dnsCacheEntry struct {
 	storedAt   time.Time
 	expiresAt  time.Time
 	ageSeconds uint32
+	gen        uint64
 }
 
 // DNSCache is a bounded, concurrency-safe, RFC-compliant in-memory cache for proxied DNS responses.
 // It honors zero-TTL records (never caching them), decrements remaining RR TTLs on every cache hit,
-// accounts for DoH Age headers, computes negative TTL from SOA (RFC 2308 §5), and tags writes with
-// a generation counter so in-flight queries from before a config reload cannot pollute post-reload cache.
+// accounts for DoH Age headers, computes negative TTL from SOA (RFC 2308 §5), isolates DNSSEC flags
+// (CD/AD/DO), and tags writes with a generation counter so in-flight queries from before a config reload
+// cannot pollute or be read by post-reload generations.
 type DNSCache struct {
 	gen     atomic.Uint64
 	mu      sync.RWMutex
@@ -45,7 +50,7 @@ func NewDNSCache() *DNSCache {
 	return c
 }
 
-// Generation returns the current cache epoch; increments on every Clear().
+// Generation returns the current cache epoch; increments on every Clear() or ClearToGeneration().
 func (c *DNSCache) Generation() uint64 {
 	if c == nil {
 		return 0
@@ -54,12 +59,26 @@ func (c *DNSCache) Generation() uint64 {
 }
 
 // GetForQuery returns a cached IN-class single-question response matching meta.
-// Non-IN classes (e.g. CH=3, HS=4) and multi-question queries always bypass the IN-class cache.
+// Non-cacheable queries (RD=0, Opcode!=0, non-IN class, multi-question, custom EDNS options) always bypass the cache.
 func (c *DNSCache) GetForQuery(proxyKey string, meta DNSQueryMeta) ([]byte, bool) {
-	if meta.QDCount != 1 || meta.QClass != 1 {
+	return c.GetForQueryGen(0, proxyKey, meta)
+}
+
+// GetForQueryGen returns a cached response matching meta and (when expectedGen != 0) strictly matching
+// the requested cache generation barrier so a reloaded config never reads stale pre-reload entries.
+func (c *DNSCache) GetForQueryGen(expectedGen uint64, proxyKey string, meta DNSQueryMeta) ([]byte, bool) {
+	if c == nil || !meta.IsCacheableQuery() {
 		return nil, false
 	}
-	return c.Get(proxyKey, meta.QName, meta.QType, meta.TxID)
+	key := dnsCacheKey{
+		ProxyKey: proxyKey,
+		QName:    strings.ToLower(strings.TrimSuffix(meta.QName, ".")),
+		QType:    meta.QType,
+		CD:       meta.CD,
+		AD:       meta.AD,
+		DO:       meta.DO,
+	}
+	return c.getWithKey(expectedGen, key, meta.TxID)
 }
 
 func (c *DNSCache) Get(proxyKey, qname string, qtype, txID uint16) ([]byte, bool) {
@@ -71,12 +90,22 @@ func (c *DNSCache) Get(proxyKey, qname string, qtype, txID uint16) ([]byte, bool
 		QName:    strings.ToLower(strings.TrimSuffix(qname, ".")),
 		QType:    qtype,
 	}
+	return c.getWithKey(0, key, txID)
+}
+
+func (c *DNSCache) getWithKey(expectedGen uint64, key dnsCacheKey, txID uint16) ([]byte, bool) {
 	now := time.Now()
 	c.mu.RLock()
+	curGen := c.gen.Load()
 	ent, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok || !now.Before(ent.expiresAt) || len(ent.payload) < 12 {
 		return nil, false
+	}
+	if expectedGen != 0 {
+		if ent.gen != expectedGen || curGen > expectedGen {
+			return nil, false
+		}
 	}
 
 	elapsed := now.Sub(ent.storedAt)
@@ -98,11 +127,45 @@ func (c *DNSCache) Put(proxyKey, qname string, qtype uint16, resp []byte) {
 	c.PutWithMeta(c.Generation(), proxyKey, qname, qtype, resp, 0)
 }
 
-func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype uint16, resp []byte, age time.Duration) {
-	if c == nil || qname == "" || len(resp) < 12 {
+// PutForQuery stores a validated recursive DNS response keyed by meta's QName/QType and CD/AD/DO flags.
+// Allows pre-population for expectedGen >= current generation so entries survive ClearToGeneration(expectedGen).
+func (c *DNSCache) PutForQuery(expectedGen uint64, proxyKey string, meta DNSQueryMeta, resp []byte, age time.Duration) {
+	if c == nil || !meta.IsCacheableQuery() {
 		return
 	}
-	if expectedGen != 0 && c.gen.Load() != expectedGen {
+	key := dnsCacheKey{
+		ProxyKey: proxyKey,
+		QName:    strings.ToLower(strings.TrimSuffix(meta.QName, ".")),
+		QType:    meta.QType,
+		CD:       meta.CD,
+		AD:       meta.AD,
+		DO:       meta.DO,
+	}
+	c.putWithKey(expectedGen, key, resp, age)
+}
+
+func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype uint16, resp []byte, age time.Duration) {
+	if c == nil || qname == "" {
+		return
+	}
+	key := dnsCacheKey{
+		ProxyKey: proxyKey,
+		QName:    strings.ToLower(strings.TrimSuffix(qname, ".")),
+		QType:    qtype,
+	}
+	c.putWithKey(expectedGen, key, resp, age)
+}
+
+func (c *DNSCache) putWithKey(expectedGen uint64, key dnsCacheKey, resp []byte, age time.Duration) {
+	if c == nil || key.QName == "" || len(resp) < 12 {
+		return
+	}
+	if expectedGen != 0 && expectedGen < c.gen.Load() {
+		return
+	}
+	// Only cache standard recursive responses (Opcode=0, RD=1) so non-recursive or non-standard
+	// responses cannot pollute the recursive cache.
+	if (resp[2]&0x78) != 0 || (resp[2]&0x01) == 0 {
 		return
 	}
 	if err := ValidateDNSResponse(nil, resp); err != nil {
@@ -119,8 +182,8 @@ func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype
 	}
 	respQType := binary.BigEndian.Uint16(resp[qEnd : qEnd+2])
 	qClass := binary.BigEndian.Uint16(resp[qEnd+2 : qEnd+4])
-	if qClass != 1 || respQType != qtype ||
-		!strings.EqualFold(strings.TrimSuffix(respQName, "."), strings.TrimSuffix(qname, ".")) {
+	if qClass != 1 || respQType != key.QType ||
+		!strings.EqualFold(strings.TrimSuffix(respQName, "."), key.QName) {
 		return
 	}
 
@@ -155,18 +218,18 @@ func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype
 
 	cp := make([]byte, len(resp))
 	copy(cp, resp)
-	key := dnsCacheKey{
-		ProxyKey: proxyKey,
-		QName:    strings.ToLower(strings.TrimSuffix(qname, ".")),
-		QType:    qtype,
-	}
 	now := time.Now()
 	ageSec := uint32(age / time.Second)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if expectedGen != 0 && c.gen.Load() != expectedGen {
+	curGen := c.gen.Load()
+	if expectedGen != 0 && expectedGen < curGen {
 		return
+	}
+	entryGen := expectedGen
+	if entryGen == 0 {
+		entryGen = curGen
 	}
 	if len(c.entries) >= dnsCacheMaxEntries {
 		for k, v := range c.entries {
@@ -190,6 +253,7 @@ func (c *DNSCache) PutWithMeta(expectedGen uint64, proxyKey, qname string, qtype
 		storedAt:   now,
 		expiresAt:  now.Add(effectiveTTL),
 		ageSeconds: ageSec,
+		gen:        entryGen,
 	}
 }
 
@@ -200,6 +264,29 @@ func (c *DNSCache) Clear() {
 	c.mu.Lock()
 	c.gen.Add(1)
 	clear(c.entries)
+	c.mu.Unlock()
+}
+
+// ClearToGeneration advances the cache generation to nextGen (or increments by 1 if nextGen == 0 or <= current)
+// and evicts all entries from older generations while preserving valid entries already written for currentGen.
+func (c *DNSCache) ClearToGeneration(nextGen uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	cur := c.gen.Load()
+	var currentGen uint64
+	if nextGen == 0 || nextGen <= cur {
+		currentGen = c.gen.Add(1)
+	} else {
+		c.gen.Store(nextGen)
+		currentGen = nextGen
+	}
+	for k, ent := range c.entries {
+		if ent.gen < currentGen {
+			delete(c.entries, k)
+		}
+	}
 	c.mu.Unlock()
 }
 

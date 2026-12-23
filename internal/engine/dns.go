@@ -29,14 +29,36 @@ const (
 
 // DNSQueryMeta holds minimal metadata extracted from a DNS query packet.
 type DNSQueryMeta struct {
-	TxID   uint16
-	QName  string
-	QType  uint16
-	QClass uint16
-	QDCount uint16
+	TxID           uint16
+	QName          string
+	QType          uint16
+	QClass         uint16
+	QDCount        uint16
+	FlagsSet       bool
+	Opcode         uint8
+	RD             bool
+	AD             bool
+	CD             bool
+	DO             bool
+	HasEDNSOptions bool
 }
 
-// ParseDNSQueryMeta safely parses the header and first question of a DNS query message.
+// IsRecursive reports whether this query requests recursion (RD=1).
+// When FlagsSet is false (e.g. legacy struct literals that omit RD), it defaults to true for compatibility.
+func (m DNSQueryMeta) IsRecursive() bool {
+	if !m.FlagsSet {
+		return true
+	}
+	return m.RD
+}
+
+// IsCacheableQuery reports whether this query is eligible for standard recursive IN-class caching
+// and singleflight coalescing.
+func (m DNSQueryMeta) IsCacheableQuery() bool {
+	return m.QDCount == 1 && m.QClass == 1 && m.QName != "" && m.Opcode == 0 && m.IsRecursive() && !m.HasEDNSOptions
+}
+
+// ParseDNSQueryMeta safely parses the header, first question, and EDNS0 OPT flags of a DNS query message.
 func ParseDNSQueryMeta(payload []byte) (DNSQueryMeta, bool) {
 	if len(payload) < 12 {
 		return DNSQueryMeta{}, false
@@ -58,13 +80,78 @@ func ParseDNSQueryMeta(payload []byte) (DNSQueryMeta, bool) {
 	}
 	qtype := binary.BigEndian.Uint16(payload[nextOff : nextOff+2])
 	qclass := binary.BigEndian.Uint16(payload[nextOff+2 : nextOff+4])
-	return DNSQueryMeta{
-		TxID:    txID,
-		QName:   name,
-		QType:   qtype,
-		QClass:  qclass,
-		QDCount: qdCount,
-	}, true
+
+	meta := DNSQueryMeta{
+		TxID:     txID,
+		QName:    name,
+		QType:    qtype,
+		QClass:   qclass,
+		QDCount:  qdCount,
+		FlagsSet: true,
+		Opcode:   uint8((flags >> 11) & 0x0F),
+		RD:       (flags & 0x0100) != 0,
+		AD:       (flags & 0x0020) != 0,
+		CD:       (flags & 0x0010) != 0,
+	}
+
+	anCount := int(binary.BigEndian.Uint16(payload[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(payload[8:10]))
+	arCount := int(binary.BigEndian.Uint16(payload[10:12]))
+
+	off := nextOff + 4
+	for i := 1; i < int(qdCount); i++ {
+		_, qNext, qok := parseDNSName(payload, off)
+		if !qok || qNext+4 > len(payload) {
+			meta.HasEDNSOptions = true
+			return meta, true
+		}
+		off = qNext + 4
+	}
+
+	for i := 0; i < anCount+nsCount; i++ {
+		_, rrNext, rrok := parseDNSName(payload, off)
+		if !rrok || rrNext+10 > len(payload) {
+			meta.HasEDNSOptions = true
+			return meta, true
+		}
+		rdLen := int(binary.BigEndian.Uint16(payload[rrNext+8 : rrNext+10]))
+		off = rrNext + 10 + rdLen
+		if off > len(payload) {
+			meta.HasEDNSOptions = true
+			return meta, true
+		}
+	}
+
+	optCount := 0
+	for i := 0; i < arCount; i++ {
+		_, rrNext, rrok := parseDNSName(payload, off)
+		if !rrok || rrNext+10 > len(payload) {
+			meta.HasEDNSOptions = true
+			return meta, true
+		}
+		rrType := binary.BigEndian.Uint16(payload[rrNext : rrNext+2])
+		ttl := binary.BigEndian.Uint32(payload[rrNext+4 : rrNext+8])
+		rdLen := int(binary.BigEndian.Uint16(payload[rrNext+8 : rrNext+10]))
+		off = rrNext + 10 + rdLen
+		if off > len(payload) {
+			meta.HasEDNSOptions = true
+			return meta, true
+		}
+		if rrType == 41 {
+			optCount++
+			if optCount > 1 {
+				meta.HasEDNSOptions = true
+			}
+			if (ttl & 0x8000) != 0 {
+				meta.DO = true
+			}
+			if rdLen > 0 {
+				meta.HasEDNSOptions = true
+			}
+		}
+	}
+
+	return meta, true
 }
 
 // ValidateDNSResponse strictly validates DNS response wire boundaries, QR flag,

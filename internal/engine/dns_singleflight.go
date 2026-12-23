@@ -21,6 +21,9 @@ type dnsFlightKey struct {
 	ProxyKey string
 	QName    string
 	QType    uint16
+	CD       bool
+	AD       bool
+	DO       bool
 }
 
 func makeDNSFlightKey(cacheGen uint64, proxyKey, qname string, qtype uint16) dnsFlightKey {
@@ -29,6 +32,18 @@ func makeDNSFlightKey(cacheGen uint64, proxyKey, qname string, qtype uint16) dns
 		ProxyKey: proxyKey,
 		QName:    strings.ToLower(strings.TrimSuffix(strings.TrimSpace(qname), ".")),
 		QType:    qtype,
+	}
+}
+
+func makeDNSFlightKeyForMeta(cacheGen uint64, proxyKey string, meta DNSQueryMeta) dnsFlightKey {
+	return dnsFlightKey{
+		CacheGen: cacheGen,
+		ProxyKey: proxyKey,
+		QName:    strings.ToLower(strings.TrimSuffix(strings.TrimSpace(meta.QName), ".")),
+		QType:    meta.QType,
+		CD:       meta.CD,
+		AD:       meta.AD,
+		DO:       meta.DO,
 	}
 }
 
