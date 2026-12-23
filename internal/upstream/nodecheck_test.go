@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"mini-proxifier/internal/config"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -283,4 +285,180 @@ func TestExtractGoogleRegionHintFormats(t *testing.T) {
 	if got := extractGoogleRegionHint([]byte(`<a href="https://policies.google.com/terms?hl=en-SG&amp;fg=1">Terms</a>`)); got != "SG" {
 		t.Fatalf("terms hl hint = %q, want SG", got)
 	}
+}
+
+func TestCheckProxyNodeGoogleRedirectLimitAndUncompleted3xx(t *testing.T) {
+	ipSrv := newCFTraceServer(t, "198.51.100.30", "US")
+	defer ipSrv.Close()
+
+	t.Run("redirect limit exceeded", func(t *testing.T) {
+		var hops atomic.Int32
+		var gSrv *httptest.Server
+		gSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hops.Add(1)
+			http.Redirect(w, r, fmt.Sprintf("%s/hop/%d", gSrv.URL, n), http.StatusFound)
+		}))
+		defer gSrv.Close()
+
+		res := CheckProxyNodeWithOptions(context.Background(), config.ProxyConfig{Type: "socks5", Address: "127.0.0.1:7890"}, NodeCheckOptions{
+			Timeout:     3 * time.Second,
+			GoogleURL:   gSrv.URL + "/",
+			IPProviders: []IPProvider{{Name: "cloudflare", URL: ipSrv.URL, Kind: "cloudflare"}},
+			DialContext: localTestDialContext,
+		})
+		if res.OK || res.NodeStatus != "error" || res.GoogleRedirectedHK {
+			t.Fatalf("expected error on redirect limit exceeded, got %+v", res)
+		}
+		if !strings.Contains(res.GoogleError, "重定向次数超过上限") || res.Error != res.GoogleError {
+			t.Fatalf("expected redirect limit message in GoogleError/Error, got %+v", res)
+		}
+		if len(res.GoogleRedirectChain) != maxGoogleRedirects {
+			t.Fatalf("redirect chain len = %d, want %d", len(res.GoogleRedirectChain), maxGoogleRedirects)
+		}
+	})
+
+	t.Run("302 without Location header", func(t *testing.T) {
+		gSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer gSrv.Close()
+
+		res := CheckProxyNodeWithOptions(context.Background(), config.ProxyConfig{Type: "socks5", Address: "127.0.0.1:7890"}, NodeCheckOptions{
+			Timeout:     3 * time.Second,
+			GoogleURL:   gSrv.URL + "/",
+			IPProviders: []IPProvider{{Name: "cloudflare", URL: ipSrv.URL, Kind: "cloudflare"}},
+			DialContext: localTestDialContext,
+		})
+		if res.OK || res.NodeStatus != "error" || res.GoogleStatusCode != http.StatusFound || res.Error == "" {
+			t.Fatalf("expected error for 302 without Location, got %+v", res)
+		}
+	})
+
+	t.Run("last hop redirects to google.com.hk", func(t *testing.T) {
+		var hops atomic.Int32
+		var gSrv *httptest.Server
+		gSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := int(hops.Add(1))
+			if n < maxGoogleRedirects {
+				http.Redirect(w, r, fmt.Sprintf("%s/hop/%d", gSrv.URL, n), http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, "https://www.google.com.hk/?gfe_rd=cr", http.StatusFound)
+		}))
+		defer gSrv.Close()
+
+		res := CheckProxyNodeWithOptions(context.Background(), config.ProxyConfig{Type: "socks5", Address: "127.0.0.1:7890"}, NodeCheckOptions{
+			Timeout:     3 * time.Second,
+			GoogleURL:   gSrv.URL + "/",
+			IPProviders: []IPProvider{{Name: "cloudflare", URL: ipSrv.URL, Kind: "cloudflare"}},
+			DialContext: localTestDialContext,
+		})
+		if res.OK || res.NodeStatus != "abnormal" || !res.GoogleRedirectedHK || res.GoogleError != "" {
+			t.Fatalf("expected abnormal HK detection on final hop, got %+v", res)
+		}
+		if res.GoogleFinalURL != "https://www.google.com.hk/?gfe_rd=cr" || len(res.GoogleRedirectChain) != maxGoogleRedirects {
+			t.Fatalf("unexpected final HK redirect state: %+v", res)
+		}
+	})
+}
+
+func TestCheckProxyNodeRejectsInvalidExitIP(t *testing.T) {
+	gSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gSrv.Close()
+
+	badWho := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ip":"unknown","success":true,"country":"US","country_code":"US"}`))
+	}))
+	defer badWho.Close()
+
+	badInfo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ip":"N/A","country":"US"}`))
+	}))
+	defer badInfo.Close()
+
+	badAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","query":"0.0.0.0","country":"US","countryCode":"US"}`))
+	}))
+	defer badAPI.Close()
+
+	badCF := newCFTraceServer(t, "::", "US")
+	defer badCF.Close()
+
+	okCF := newCFTraceServer(t, "198.51.100.88", "US")
+	defer okCF.Close()
+
+	t.Run("falls back past invalid IPs to valid provider", func(t *testing.T) {
+		res := CheckProxyNodeWithOptions(context.Background(), config.ProxyConfig{Type: "socks5", Address: "127.0.0.1:7890"}, NodeCheckOptions{
+			Timeout:   3 * time.Second,
+			GoogleURL: gSrv.URL + "/",
+			IPProviders: []IPProvider{
+				{Name: "ipwho.is", URL: badWho.URL, Kind: "ipwho"},
+				{Name: "ipinfo.io", URL: badInfo.URL, Kind: "ipinfo"},
+				{Name: "ip-api.com", URL: badAPI.URL, Kind: "ipapi"},
+				{Name: "cloudflare-bad", URL: badCF.URL, Kind: "cloudflare"},
+				{Name: "cloudflare-ok", URL: okCF.URL, Kind: "cloudflare"},
+			},
+			DialContext: localTestDialContext,
+		})
+		if !res.OK || res.ExitIP != "198.51.100.88" || res.IPSource != "cloudflare-ok" || res.IPError != "" {
+			t.Fatalf("expected fallback to valid cloudflare provider, got %+v", res)
+		}
+	})
+
+	t.Run("all providers return invalid IPs", func(t *testing.T) {
+		res := CheckProxyNodeWithOptions(context.Background(), config.ProxyConfig{Type: "socks5", Address: "127.0.0.1:7890"}, NodeCheckOptions{
+			Timeout:   3 * time.Second,
+			GoogleURL: gSrv.URL + "/",
+			IPProviders: []IPProvider{
+				{Name: "ipwho.is", URL: badWho.URL, Kind: "ipwho"},
+				{Name: "ipinfo.io", URL: badInfo.URL, Kind: "ipinfo"},
+				{Name: "ip-api.com", URL: badAPI.URL, Kind: "ipapi"},
+				{Name: "cloudflare", URL: badCF.URL, Kind: "cloudflare"},
+			},
+			DialContext: localTestDialContext,
+		})
+		if res.ExitIP != "" || res.IPSource != "" || res.IPError == "" {
+			t.Fatalf("expected empty ExitIP and non-empty IPError when all providers return invalid IPs, got %+v", res)
+		}
+	})
+
+	t.Run("validateExitIP edge cases", func(t *testing.T) {
+		validCases := []struct {
+			in   string
+			want string
+		}{
+			{"203.0.113.10", "203.0.113.10"},
+			{" 198.51.100.1 ", "198.51.100.1"},
+			{"::ffff:203.0.113.10", "203.0.113.10"},
+			{"2001:db8::1", "2001:db8::1"},
+		}
+		for _, tc := range validCases {
+			got, err := validateExitIP(tc.in)
+			if err != nil || got != tc.want {
+				t.Errorf("validateExitIP(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+			}
+		}
+
+		invalidCases := []string{
+			"",
+			"   ",
+			"unknown",
+			"N/A",
+			"error",
+			"<html><body>blocked</body></html>",
+			"0.0.0.0",
+			"::",
+			"::ffff:0.0.0.0",
+			"224.0.0.1",
+			"ff02::1",
+			"fe80::1%eth0",
+		}
+		for _, in := range invalidCases {
+			if got, err := validateExitIP(in); err == nil {
+				t.Errorf("validateExitIP(%q) = (%q, nil), want error", in, got)
+			}
+		}
+	})
 }

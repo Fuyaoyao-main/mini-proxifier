@@ -11,6 +11,7 @@ import (
 	"mini-proxifier/internal/version"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -213,7 +214,7 @@ func CheckProxyNodeWithOptions(ctx context.Context, proxyCfg config.ProxyConfig,
 		} else {
 			res.Summary = fmt.Sprintf("受限：Google 返回 HTTP %d（风控/验证码受限）", res.GoogleStatusCode)
 		}
-	case res.GoogleStatusCode >= 200 && res.GoogleStatusCode < 400:
+	case res.GoogleStatusCode >= 200 && res.GoogleStatusCode < 300:
 		res.OK, res.NodeStatus = true, "ok"
 		res.Summary = "正常：访问 Google 未重定向至 google.com.hk"
 	default:
@@ -227,11 +228,12 @@ func probeGoogle(ctx context.Context, tr *http.Transport, targetURL string, time
 	var out googleProbeResult
 	t0 := time.Now()
 	var (
-		chain         []string
-		redirectedHK  bool
-		hkFinalURL    string
-		sorryDetected bool
-		sorryFinalURL string
+		chain                 []string
+		redirectedHK          bool
+		hkFinalURL            string
+		sorryDetected         bool
+		sorryFinalURL         string
+		redirectLimitExceeded bool
 	)
 	client := &http.Client{
 		Transport: tr,
@@ -248,6 +250,7 @@ func probeGoogle(ctx context.Context, tr *http.Transport, targetURL string, time
 				return http.ErrUseLastResponse
 			}
 			if len(via) >= maxGoogleRedirects {
+				redirectLimitExceeded = true
 				return http.ErrUseLastResponse
 			}
 			req.Header.Set("User-Agent", googleBrowserUserAgent)
@@ -310,6 +313,10 @@ func probeGoogle(ctx context.Context, tr *http.Transport, targetURL string, time
 			}
 		}
 	}
+	if redirectLimitExceeded {
+		out.errMsg = fmt.Sprintf("Google 重定向次数超过上限 (%d 次)", maxGoogleRedirects)
+		return out
+	}
 	if !out.redirectedHK && resp.StatusCode == http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxGoogleBodyBytes))
 		out.regionHint = extractGoogleRegionHint(body)
@@ -340,6 +347,31 @@ func probeExitIP(ctx context.Context, tr *http.Transport, providers []IPProvider
 	}
 	return ipProbeResult{errMsg: strings.Join(errs, "; ")}
 }
+func validateExitIP(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("empty ip")
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		display := s
+		if len(display) > 64 {
+			display = display[:64] + "..."
+		}
+		return "", fmt.Errorf("invalid ip %q: %w", display, err)
+	}
+	if addr.Zone() != "" {
+		return "", fmt.Errorf("invalid ip %q: zone not allowed", s)
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() {
+		return "", fmt.Errorf("invalid ip %q: unspecified address", s)
+	}
+	if addr.IsMulticast() {
+		return "", fmt.Errorf("invalid ip %q: multicast address", s)
+	}
+	return addr.String(), nil
+}
 func querySingleIPProvider(ctx context.Context, client *http.Client, prov IPProvider) (ipProbeResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, prov.URL, nil)
 	if err != nil {
@@ -359,18 +391,28 @@ func querySingleIPProvider(ctx context.Context, client *http.Client, prov IPProv
 	if err != nil {
 		return ipProbeResult{}, err
 	}
+	var parsed ipProbeResult
 	switch strings.ToLower(strings.TrimSpace(prov.Kind)) {
 	case "ipwho":
-		return parseIPWho(body)
+		parsed, err = parseIPWho(body)
 	case "ipinfo":
-		return parseIPInfo(body)
+		parsed, err = parseIPInfo(body)
 	case "ipapi":
-		return parseIPAPI(body)
+		parsed, err = parseIPAPI(body)
 	case "cloudflare":
-		return parseCloudflareTrace(body)
+		parsed, err = parseCloudflareTrace(body)
 	default:
 		return ipProbeResult{}, fmt.Errorf("unsupported provider kind %q", prov.Kind)
 	}
+	if err != nil {
+		return ipProbeResult{}, err
+	}
+	normalizedIP, err := validateExitIP(parsed.exitIP)
+	if err != nil {
+		return ipProbeResult{}, err
+	}
+	parsed.exitIP = normalizedIP
+	return parsed, nil
 }
 func parseIPWho(body []byte) (ipProbeResult, error) {
 	var raw struct {
@@ -399,9 +441,9 @@ func parseIPWho(body []byte) (ipProbeResult, error) {
 		}
 		return ipProbeResult{}, errors.New("success=false")
 	}
-	ip := strings.TrimSpace(raw.IP)
-	if ip == "" {
-		return ipProbeResult{}, errors.New("empty ip")
+	ip, err := validateExitIP(raw.IP)
+	if err != nil {
+		return ipProbeResult{}, err
 	}
 	asn := ""
 	if raw.Connection.ASN > 0 {
@@ -427,9 +469,9 @@ func parseIPInfo(body []byte) (ipProbeResult, error) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return ipProbeResult{}, fmt.Errorf("json decode: %w", err)
 	}
-	ip := strings.TrimSpace(raw.IP)
-	if ip == "" {
-		return ipProbeResult{}, errors.New("empty ip")
+	ip, err := validateExitIP(raw.IP)
+	if err != nil {
+		return ipProbeResult{}, err
 	}
 	asn, org := splitASAndOrg(raw.Org)
 	cc := strings.ToUpper(strings.TrimSpace(raw.Country))
@@ -461,9 +503,9 @@ func parseIPAPI(body []byte) (ipProbeResult, error) {
 		}
 		return ipProbeResult{}, errors.New("status=" + raw.Status)
 	}
-	ip := strings.TrimSpace(raw.Query)
-	if ip == "" {
-		return ipProbeResult{}, errors.New("empty ip")
+	ip, err := validateExitIP(raw.Query)
+	if err != nil {
+		return ipProbeResult{}, err
 	}
 	asn, asOrg := splitASAndOrg(raw.AS)
 	org := strings.TrimSpace(raw.Org)
@@ -478,7 +520,7 @@ func parseIPAPI(body []byte) (ipProbeResult, error) {
 	}, nil
 }
 func parseCloudflareTrace(body []byte) (ipProbeResult, error) {
-	var ip, loc string
+	var rawIP, loc string
 	for _, line := range strings.Split(string(body), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
@@ -486,13 +528,14 @@ func parseCloudflareTrace(body []byte) (ipProbeResult, error) {
 		}
 		switch strings.TrimSpace(k) {
 		case "ip":
-			ip = strings.TrimSpace(v)
+			rawIP = strings.TrimSpace(v)
 		case "loc":
 			loc = strings.ToUpper(strings.TrimSpace(v))
 		}
 	}
-	if ip == "" {
-		return ipProbeResult{}, errors.New("empty ip in trace")
+	ip, err := validateExitIP(rawIP)
+	if err != nil {
+		return ipProbeResult{}, err
 	}
 	return ipProbeResult{exitIP: ip, country: loc, countryCode: loc}, nil
 }
