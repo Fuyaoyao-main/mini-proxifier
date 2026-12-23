@@ -14,6 +14,7 @@
   "proxy_dns_for_proxy": true,
   "unresolved_owner_policy": "direct",
   "dns_upstream": "https://cloudflare-dns.com/dns-query",
+  "doh_failover_policy": "same_provider",
   "system_dns_mode": "off",
   "system_dns_proxy": "local_socks5",
   "proxies": {
