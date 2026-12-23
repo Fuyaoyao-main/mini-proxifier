@@ -8,7 +8,6 @@ import {
   type SystemDNSAutoStrategy,
 } from '../utils/proxySwitch';
 
-
 interface Props {
   config: AppConfig;
   targetKey: string;
@@ -18,13 +17,11 @@ interface Props {
   onConfirm: (options: SwitchProxyOptions) => Promise<void>;
 }
 
-
 type BooleanSwitchOptionKey =
   | 'includeDefaultProxy'
   | 'includeActiveRules'
   | 'includeSystemDNS'
   | 'includeAllProfiles';
-
 
 function formatSystemDNSMode(mode?: string): string {
   switch (mode) {
@@ -37,7 +34,6 @@ function formatSystemDNSMode(mode?: string): string {
   }
 }
 
-
 export const ProxySwitchModal: React.FC<Props> = ({
   config,
   targetKey,
@@ -48,33 +44,27 @@ export const ProxySwitchModal: React.FC<Props> = ({
 }) => {
   const [options, setOptions] = useState<SwitchProxyOptions>({ ...DEFAULT_SWITCH_PROXY_OPTIONS });
 
-
   useEffect(() => {
     setOptions({ ...DEFAULT_SWITCH_PROXY_OPTIONS });
   }, [targetKey]);
-
 
   const preview = useMemo(
     () => previewSwitchProxy(config, targetKey, options),
     [config, targetKey, options]
   );
 
-
   const toggle = (field: BooleanSwitchOptionKey) => {
     setOptions((prev) => ({ ...prev, [field]: !prev[field] }));
   };
-
 
   const setSystemDNSAutoStrategy = (strategy: SystemDNSAutoStrategy) => {
     setOptions((prev) => ({ ...prev, systemDNSAutoStrategy: strategy }));
   };
 
-
   const showAutoDNSStrategyChoice =
     preview.systemDNSIsAuto &&
     !options.includeSystemDNS &&
     (preview.systemDNSPinnedToPrevious || preview.systemDNSAutoFollowDrift);
-
 
   const renderDefaultBadge = () => {
     if (!preview.defaultProxyApplicable) {
@@ -93,7 +83,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
     return <span className="proxy-switch-badge ok">已是目标代理</span>;
   };
 
-
   const renderActiveRulesBadge = () => {
     if (preview.activeProxyRulesTotal === 0) {
       return <span className="proxy-switch-badge muted">当前无代理规则</span>;
@@ -111,11 +100,9 @@ export const ProxySwitchModal: React.FC<Props> = ({
     return <span className="proxy-switch-badge ok">全部已是目标代理</span>;
   };
 
-
   const renderSystemDNSBadge = () => {
     const before = preview.effectiveSystemDNSBefore;
     const after = preview.effectiveSystemDNSAfter;
-
 
     if (!options.includeSystemDNS) {
       if (preview.systemDNSPinnedToPrevious) {
@@ -142,7 +129,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
       return <span className="proxy-switch-badge muted">保持不变</span>;
     }
 
-
     if (preview.systemDNSEffectiveChanged) {
       const fromLabel = preview.systemDNSIsAuto
         ? `自动(${before || '未设置'})`
@@ -154,7 +140,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
       );
     }
 
-
     if (preview.systemDNSProxyChanged && preview.systemDNSIsAuto) {
       return (
         <span className="proxy-switch-badge accent mono">
@@ -163,10 +148,8 @@ export const ProxySwitchModal: React.FC<Props> = ({
       );
     }
 
-
     return <span className="proxy-switch-badge ok">已是目标代理</span>;
   };
-
 
   const renderProfilesBadge = () => {
     if (preview.profilesTotal === 0) {
@@ -191,13 +174,11 @@ export const ProxySwitchModal: React.FC<Props> = ({
     return <span className="proxy-switch-badge ok">全部方案已是目标代理</span>;
   };
 
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving || preview.totalChanges === 0) return;
     await onConfirm(options);
   };
-
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -208,7 +189,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
             <X size={16} />
           </button>
         </div>
-
 
         <form onSubmit={handleSubmit}>
           <div className="modal-body">
@@ -227,7 +207,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
               </div>
               <span className="proxy-switch-target-safe">仅替换代理指向，不改动直连 / 拦截规则</span>
             </div>
-
 
             <div className="proxy-switch-options">
               <label className="proxy-switch-option">
@@ -248,7 +227,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
                 </div>
               </label>
 
-
               <label className="proxy-switch-option">
                 <input
                   type="checkbox"
@@ -267,7 +245,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
                 </div>
               </label>
 
-
               <label className="proxy-switch-option">
                 <input
                   type="checkbox"
@@ -285,7 +262,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
                   </div>
                 </div>
               </label>
-
 
               {showAutoDNSStrategyChoice && (
                 <div
@@ -330,7 +306,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
                 </div>
               )}
 
-
               <label className={`proxy-switch-option${preview.profilesTotal === 0 ? ' is-disabled' : ''}`}>
                 <input
                   type="checkbox"
@@ -352,7 +327,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
               </label>
             </div>
 
-
             {preview.totalChanges > 0 ? (
               <div className="proxy-switch-summary">
                 <Info size={15} />
@@ -373,7 +347,6 @@ export const ProxySwitchModal: React.FC<Props> = ({
               </div>
             )}
           </div>
-
 
           <div className="modal-footer">
             <button type="button" className="btn" onClick={onClose} disabled={saving}>

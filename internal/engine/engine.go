@@ -100,9 +100,15 @@ type udpLogKey struct {
 	DstPort uint16
 }
 
+type engineState struct {
+	cfg    *config.Config
+	dnsGen uint64
+}
+
 // Engine runs WinDivert SOCKET + NETWORK interception and the local transparent proxy relay.
 type Engine struct {
-	cfgPtr       atomic.Pointer[config.Config]
+	statePtr     atomic.Pointer[engineState]
+	reloadMu     sync.Mutex
 	redirectPort uint16
 	selfPID      uint32
 	driver       Driver
@@ -194,7 +200,10 @@ func NewWithCallbacks(cfg *config.Config, store *telemetry.Store, onStateChange 
 		proxyPIDs:   make(map[uint32]struct{}, 4),
 		activeConns: make(map[net.Conn]struct{}, 64),
 	}
-	e.cfgPtr.Store(cfg.Clone())
+	e.statePtr.Store(&engineState{
+		cfg:    cfg.Clone(),
+		dnsGen: e.dnsCache.Generation(),
+	})
 	e.refreshLocalProxyPIDs(cfg)
 	return e
 }
@@ -209,6 +218,9 @@ func (e *Engine) ReloadConfig(cfg *config.Config) error {
 	if cfg == nil {
 		return nil
 	}
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
 	e.connMu.Lock()
 	if e.stopping {
 		e.connMu.Unlock()
@@ -217,16 +229,26 @@ func (e *Engine) ReloadConfig(cfg *config.Config) error {
 	e.connMu.Unlock()
 
 	cloned := cfg.Clone()
-	e.cfgPtr.Store(cloned)
+	prev := e.currentState()
+	nextGen := e.dnsCache.Generation() + 1
+	if prev != nil && prev.dnsGen+1 > nextGen {
+		nextGen = prev.dnsGen + 1
+	}
+	// Atomically pair the new config with the new DNS generation BEFORE clearing older cache entries,
+	// so no concurrent reader can ever see the new config paired with the old DNS cache generation.
+	e.statePtr.Store(&engineState{
+		cfg:    cloned,
+		dnsGen: nextGen,
+	})
+	e.dnsCache.ClearToGeneration(nextGen)
 	e.refreshLocalProxyPIDs(cloned)
-	e.dnsCache.Clear()
 	e.dohPool.CloseAll()
 	e.dohHealth.Clear()
 	spErr := e.syncSystemProxy(cloned)
-	log.Printf("[READY] Rules & proxies hot-reloaded (%d rules, %d proxies, default=%s, sysproxy_guard=%v, block_quic=%v, block_udp=%v, proxy_dns=%v, sys_dns=%s, unresolved=%s, dns_upstream=%s)",
+	log.Printf("[READY] Rules & proxies hot-reloaded (%d rules, %d proxies, default=%s, sysproxy_guard=%v, block_quic=%v, block_udp=%v, proxy_dns=%v, sys_dns=%s, unresolved=%s, dns_upstream=%s, doh_failover=%s)",
 		len(cloned.Rules), len(cloned.Proxies), cloned.DefaultAction, cloned.DisableSystemProxy,
 		cloned.ShouldBlockQUICForProxy(), cloned.ShouldBlockUDPForProxy(), cloned.ShouldProxyDNSForProxy(),
-		cloned.EffectiveSystemDNSMode(), cloned.EffectiveUnresolvedOwnerPolicy(), cloned.DNSUpstream)
+		cloned.EffectiveSystemDNSMode(), cloned.EffectiveUnresolvedOwnerPolicy(), cloned.DNSUpstream, cloned.EffectiveDoHFailoverPolicy())
 	return spErr
 }
 
@@ -287,8 +309,24 @@ func (e *Engine) Health() HealthSnapshot {
 	return snap
 }
 
+func (e *Engine) currentState() *engineState {
+	return e.statePtr.Load()
+}
+
 func (e *Engine) currentConfig() *config.Config {
-	return e.cfgPtr.Load()
+	st := e.statePtr.Load()
+	if st == nil {
+		return nil
+	}
+	return st.cfg
+}
+
+func (e *Engine) currentDoHFailoverPolicy() string {
+	cfg := e.currentConfig()
+	if cfg == nil {
+		return DoHFailoverSameProvider
+	}
+	return cfg.EffectiveDoHFailoverPolicy()
 }
 
 func extractLocalProxyPorts(cfg *config.Config) []uint16 {
@@ -607,19 +645,20 @@ func (e *Engine) probeUpstreamsAsync(ctx context.Context, cfg *config.Config) {
 		checkDoH bool
 	}
 	targets := make([]probeTarget, 0, len(cfg.Proxies))
-	idxByAddr := make(map[string]int, len(cfg.Proxies))
+	idxByIdentity := make(map[string]int, len(cfg.Proxies))
 	addTarget := func(name string, checkDoH bool) {
 		p, ok := cfg.Proxies[name]
 		if !ok || p.Address == "" {
 			return
 		}
-		if idx, dup := idxByAddr[p.Address]; dup {
+		identity := dohPoolKey(p)
+		if idx, dup := idxByIdentity[identity]; dup {
 			if checkDoH {
 				targets[idx].checkDoH = true
 			}
 			return
 		}
-		idxByAddr[p.Address] = len(targets)
+		idxByIdentity[identity] = len(targets)
 		targets = append(targets, probeTarget{name: name, addr: p.Address, proxyCfg: p, checkDoH: checkDoH})
 	}
 	proxyDNSEnabled := cfg.IsDoHUpstream() && cfg.ShouldProxyDNSForProxy()
@@ -642,6 +681,7 @@ func (e *Engine) probeUpstreamsAsync(ctx context.Context, cfg *config.Config) {
 	}
 
 	dohURL := cfg.EffectiveDoHURL()
+	failoverPolicy := cfg.EffectiveDoHFailoverPolicy()
 	sem := make(chan struct{}, upstreamProbeConcurrency)
 	var pwg sync.WaitGroup
 	for _, t := range targets {
@@ -665,27 +705,30 @@ func (e *Engine) probeUpstreamsAsync(ctx context.Context, cfg *config.Config) {
 			if !pt.checkDoH || ctx.Err() != nil {
 				return
 			}
-			start := time.Now()
 			var (
-				rtt time.Duration
-				err error
+				outcome DoHQueryOutcome
+				err     error
 			)
 			if e.dohProbeFn != nil {
-				rtt, err = e.dohProbeFn(ctx, pt.proxyCfg, dohURL, 6*time.Second)
+				rtt, pErr := e.dohProbeFn(ctx, pt.proxyCfg, dohURL, 6*time.Second)
+				err = pErr
+				outcome = DoHQueryOutcome{
+					PrimaryHost:   dohHostOf(dohURL),
+					PrimaryOK:     pErr == nil,
+					ActualHost:    dohHostOf(dohURL),
+					ActualURL:     dohURL,
+					TotalDuration: rtt,
+				}
+				if pErr != nil {
+					outcome.PrimaryErr = pErr.Error()
+				}
 			} else {
-				_, _, err = e.queryDoHWithRecovery(ctx, pt.proxyCfg, dohURL, buildDoHProbeQuery(), 6*time.Second)
-				rtt = time.Since(start)
+				_, _, outcome, err = e.queryDoHWithRecoveryOutcome(ctx, pt.proxyCfg, dohURL, failoverPolicy, buildDoHProbeQuery(), 6*time.Second)
 			}
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil {
-				log.Printf("[WARN]  Upstream DoH probe via %q (%s) to %s failed: %v (DNS may stall until proxy node recovers or dns_upstream is changed)",
-					pt.name, pt.addr, dohHostOf(dohURL), err)
-			} else {
-				log.Printf("[READY] Upstream DoH probe via %q (%s) to %s OK (%dms)",
-					pt.name, pt.addr, dohHostOf(dohURL), rtt.Milliseconds())
-			}
+			log.Print(FormatDoHProbeReport(pt.name, pt.addr, outcome, err))
 		}(t)
 	}
 	pwg.Wait()
@@ -1185,11 +1228,11 @@ func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo,
 		return
 	}
 
-	// Capture DNS cache generation BEFORE reading config so a concurrent ReloadConfig
-	// (which stores new cfg before incrementing cache generation) can never pair an old
-	// config snapshot with the post-reload cache generation.
-	cacheGen := e.dnsCache.Generation()
-	cfg := e.currentConfig()
+	// Atomically load (config, dnsGen) together so ReloadConfig can never pair a new
+	// config snapshot with an old DNS cache generation (or vice versa).
+	st := e.currentState()
+	cfg := st.cfg
+	cacheGen := st.dnsGen
 	pid, found := e.lookupPID(ipProtoUDP, uinfo.IsIPv6, uinfo.SrcIP, uinfo.SrcPort)
 	var pinfo proc.Info
 	isSelfOrProxy := false
@@ -1268,10 +1311,8 @@ func (e *Engine) injectUDPDNSReply(uinfo UDPPacketInfo, origAddr windivert.Addre
 	return nil
 }
 
-// queryDoHWithRecovery executes a DoH query through per-endpoint pooled HTTP/2 clients,
-// evicting dead transports on error, retrying once on fast stale-socket EOF/reset failures,
-// and failing over cleanly across built-in public DoH backup endpoints (over the exact same
-// upstream proxy, zero DNS leak) when primary is a known public DoH resolver.
+// queryDoHWithRecovery executes a DoH query through per-endpoint pooled HTTP/2 clients
+// using the current config's DoH failover policy.
 func (e *Engine) queryDoHWithRecovery(
 	ctx context.Context,
 	proxyCfg config.ProxyConfig,
@@ -1279,19 +1320,42 @@ func (e *Engine) queryDoHWithRecovery(
 	query []byte,
 	timeout time.Duration,
 ) ([]byte, time.Duration, error) {
+	resp, age, _, err := e.queryDoHWithRecoveryOutcome(ctx, proxyCfg, dohURL, e.currentDoHFailoverPolicy(), query, timeout)
+	return resp, age, err
+}
+
+// queryDoHWithRecoveryOutcome executes a DoH query through per-endpoint pooled HTTP/2 clients,
+// evicting dead transports on error, retrying once on fast stale-socket EOF/reset failures,
+// and failing over strictly according to failoverPolicy while returning structured outcome telemetry.
+func (e *Engine) queryDoHWithRecoveryOutcome(
+	ctx context.Context,
+	proxyCfg config.ProxyConfig,
+	dohURL string,
+	failoverPolicy string,
+	query []byte,
+	timeout time.Duration,
+) ([]byte, time.Duration, DoHQueryOutcome, error) {
+	t0 := time.Now()
+	primaryHost := dohHostOf(dohURL)
+	outcome := DoHQueryOutcome{
+		PrimaryHost: primaryHost,
+	}
 	if timeout <= 0 {
 		timeout = 6 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
 	proxyPoolID := dohPoolKey(proxyCfg)
-	primaryHost := dohHostOf(dohURL)
 
-	candidates := buildDoHCandidates(dohURL)
+	candidates := buildDoHCandidatesWithPolicy(dohURL, failoverPolicy)
 	if len(candidates) == 0 {
-		return nil, 0, fmt.Errorf("empty doh upstream url")
+		outcome.TotalDuration = time.Since(t0)
+		return nil, 0, outcome, fmt.Errorf("empty doh upstream url")
 	}
 	if e.dohHealth != nil && len(candidates) > 1 {
 		candidates = e.dohHealth.OrderCandidates(proxyPoolID, candidates, time.Now())
+	}
+	if len(candidates) > 0 && dohHostOf(candidates[0]) != primaryHost {
+		outcome.PrimaryInCooldown = true
 	}
 
 	var (
@@ -1302,12 +1366,14 @@ func (e *Engine) queryDoHWithRecovery(
 	)
 	for i, ep := range candidates {
 		if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
+			outcome.TotalDuration = time.Since(t0)
+			return nil, 0, outcome, ctx.Err()
 		}
 		remaining := time.Until(deadline)
 		if i > 0 && remaining < 400*time.Millisecond {
 			break
 		}
+		epHost := dohHostOf(ep)
 		attemptTimeout := computeDoHAttemptTimeout(remaining, i, len(candidates))
 		attemptDeadline := time.Now().Add(attemptTimeout)
 		client := e.dohPool.ClientForEndpoint(proxyCfg, ep)
@@ -1316,20 +1382,29 @@ func (e *Engine) queryDoHWithRecovery(
 			if e.dohHealth != nil {
 				e.dohHealth.RecordSuccess(proxyPoolID, ep)
 			}
+			outcome.ActualHost = epHost
+			outcome.ActualURL = ep
+			outcome.UsedFallback = epHost != primaryHost
+			outcome.PrimaryOK = !outcome.UsedFallback && !failedAny && !outcome.PrimaryInCooldown
+			if outcome.UsedFallback && outcome.FailoverCount == 0 {
+				outcome.FailoverCount = 1
+			}
+			outcome.TotalDuration = time.Since(t0)
 			if failedAny && e.dohHealth != nil && e.dohHealth.ShouldLogFailover(proxyPoolID, failedHost, time.Now()) {
 				log.Printf("[WARN]  DoH upstream %s failed (%s); switched to backup %s via %s",
-					failedHost, primaryErrStr, dohHostOf(ep), proxyCfg.Address)
-			} else if !failedAny && i == 0 && len(candidates) > 1 && dohHostOf(ep) != primaryHost {
+					failedHost, primaryErrStr, epHost, proxyCfg.Address)
+			} else if !failedAny && i == 0 && len(candidates) > 1 && epHost != primaryHost {
 				// Primary is currently cooling down; served directly from healthy backup.
 				if e.dohHealth != nil && e.dohHealth.ShouldLogFailover(proxyPoolID, primaryHost, time.Now()) {
 					log.Printf("[WARN]  DoH upstream %s is in cooldown; routing via backup %s through %s",
-						primaryHost, dohHostOf(ep), proxyCfg.Address)
+						primaryHost, epHost, proxyCfg.Address)
 				}
 			}
-			return resp, age, nil
+			return resp, age, outcome, nil
 		}
 		if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
+			outcome.TotalDuration = time.Since(t0)
+			return nil, 0, outcome, ctx.Err()
 		}
 
 		e.dohPool.ResetEndpointOnError(proxyCfg, ep, client, err)
@@ -1343,10 +1418,19 @@ func (e *Engine) queryDoHWithRecovery(
 						if e.dohHealth != nil {
 							e.dohHealth.RecordSuccess(proxyPoolID, ep)
 						}
-						return resp2, age2, nil
+						outcome.ActualHost = epHost
+						outcome.ActualURL = ep
+						outcome.UsedFallback = epHost != primaryHost
+						outcome.PrimaryOK = !outcome.UsedFallback && !failedAny && !outcome.PrimaryInCooldown
+						if outcome.UsedFallback && outcome.FailoverCount == 0 {
+							outcome.FailoverCount = 1
+						}
+						outcome.TotalDuration = time.Since(t0)
+						return resp2, age2, outcome, nil
 					}
 					if ctx.Err() != nil {
-						return nil, 0, ctx.Err()
+						outcome.TotalDuration = time.Since(t0)
+						return nil, 0, outcome, ctx.Err()
 					}
 					e.dohPool.ResetEndpointOnError(proxyCfg, ep, fresh, err2)
 					err = err2
@@ -1355,19 +1439,27 @@ func (e *Engine) queryDoHWithRecovery(
 		}
 
 		lastErr = err
+		if epHost == primaryHost && outcome.PrimaryErr == "" {
+			outcome.PrimaryErr = err.Error()
+		}
 		if !isDoHFailoverEligibleErr(err) {
-			return nil, 0, err
+			outcome.TotalDuration = time.Since(t0)
+			return nil, 0, outcome, err
 		}
 		if e.dohHealth != nil {
 			e.dohHealth.RecordFailure(proxyPoolID, ep, time.Now(), err)
 		}
 		if !failedAny {
 			failedAny = true
-			failedHost = dohHostOf(ep)
+			failedHost = epHost
 			primaryErrStr = err.Error()
 		}
+		if i+1 < len(candidates) {
+			outcome.FailoverCount++
+		}
 	}
-	return nil, 0, lastErr
+	outcome.TotalDuration = time.Since(t0)
+	return nil, 0, outcome, lastErr
 }
 
 func (e *Engine) spawnProxyDNS(
@@ -1382,8 +1474,9 @@ func (e *Engine) spawnProxyDNS(
 	pinfo proc.Info,
 	match config.MatchResult,
 ) {
-	// Fast path: serve from bounded in-memory DNS cache (with decremented remaining TTL).
-	if cachedResp, hit := e.dnsCache.GetForQuery(match.ProxyKey, meta); hit {
+	// Fast path: serve from bounded in-memory DNS cache pinned to this config's cacheGen
+	// (respecting RD/Opcode/CD/AD/DO/EDNS semantics and decremented remaining TTL).
+	if cachedResp, hit := e.dnsCache.GetForQueryGen(cacheGen, match.ProxyKey, meta); hit {
 		if err := e.injectUDPDNSReply(uinfo, origAddr, cachedResp); err == nil {
 			if cfg.LogLevel == "debug" {
 				log.Printf("[DNS]    %-22s (PID %-5d) -> %s (%s) [cache hit] [%s]",
@@ -1393,10 +1486,10 @@ func (e *Engine) spawnProxyDNS(
 		}
 	}
 
-	// Singleflight deduplication for single-question IN-class queries:
+	// Singleflight deduplication for cacheable standard recursive IN-class queries:
 	// Duplicate concurrent queries (and UDP retransmits during upstream stalls or wake-up)
 	// attach to the active flight instead of consuming extra semaphore slots and upstream dials.
-	useFlight := e.dnsFlight != nil && meta.QDCount == 1 && meta.QClass == 1 && meta.QName != ""
+	useFlight := e.dnsFlight != nil && meta.IsCacheableQuery()
 	var (
 		flightKey dnsFlightKey
 		flight    *dnsFlight
@@ -1415,7 +1508,7 @@ func (e *Engine) spawnProxyDNS(
 		}
 	}
 	if useFlight {
-		flightKey = makeDNSFlightKey(cacheGen, match.ProxyKey, meta.QName, meta.QType)
+		flightKey = makeDNSFlightKeyForMeta(cacheGen, match.ProxyKey, meta)
 		dedupKey = fmt.Sprintf("%s:%d->%s:%d#%d", uinfo.SrcIP.String(), uinfo.SrcPort, uinfo.DstIP.String(), uinfo.DstPort, meta.TxID)
 		if attached, full := e.dnsFlight.Attach(flightKey, maxDNSFlightWaiters, dedupKey, makeWaiterCB()); attached {
 			return
@@ -1450,6 +1543,7 @@ func (e *Engine) spawnProxyDNS(
 	proxyCfg := *match.Proxy
 	useDoH := cfg.IsDoHUpstream()
 	dohURL := cfg.EffectiveDoHURL()
+	dohPolicy := cfg.EffectiveDoHFailoverPolicy()
 	dnsHost, dnsPort := cfg.EffectiveDNSUpstream()
 	dnsProto := "DNS/UDP"
 	if useDoH {
@@ -1502,8 +1596,9 @@ func (e *Engine) spawnProxyDNS(
 			})
 		}
 
+		var dohOutcome DoHQueryOutcome
 		if useDoH {
-			resp, age, err = e.queryDoHWithRecovery(ctx, proxyCfg, dohURL, query, 6*time.Second)
+			resp, age, dohOutcome, err = e.queryDoHWithRecoveryOutcome(ctx, proxyCfg, dohURL, dohPolicy, query, 6*time.Second)
 		} else {
 			resp, err = QueryDNSOverTCP(ctx, func(dctx context.Context) (net.Conn, error) {
 				c, err := upstream.DialContext(dctx, proxyCfg, dnsHost, dnsPort, 5*time.Second)
@@ -1518,7 +1613,7 @@ func (e *Engine) spawnProxyDNS(
 		}
 
 		if err == nil {
-			e.dnsCache.PutWithMeta(cacheGen, match.ProxyKey, meta.QName, meta.QType, resp, age)
+			e.dnsCache.PutForQuery(cacheGen, match.ProxyKey, meta, resp, age)
 		}
 		coalesced := finishFlight()
 
@@ -1550,8 +1645,12 @@ func (e *Engine) spawnProxyDNS(
 			e.store.AddBytes(connID, int64(len(query)), int64(len(resp)))
 			e.store.EndProxied(connID, nil)
 		}
+		upstreamLabel := net.JoinHostPort(dnsHost, strconv.Itoa(int(dnsPort)))
+		if useDoH && dohOutcome.UsedFallback && dohOutcome.ActualHost != "" {
+			upstreamLabel = fmt.Sprintf("%s->%s:%d", dnsHost, dohOutcome.ActualHost, dnsPort)
+		}
 		log.Printf("[DNS]    %-22s (PID %-5d) -> %-42s [%s] via %s (%s) [%s]",
-			pinfo.Name, pid, displayHost, dnsProto, match.ProxyKey, net.JoinHostPort(dnsHost, strconv.Itoa(int(dnsPort))), match.RuleName)
+			pinfo.Name, pid, displayHost, dnsProto, match.ProxyKey, upstreamLabel, match.RuleName)
 	}()
 }
 
@@ -1702,7 +1801,7 @@ func (e *Engine) runNetworkLoop(ctx context.Context, readyCh chan<- struct{}) {
 				e.sendNetPacket(pkt, &addr)
 				continue
 			}
-			e.nat.Put(key, NATEntry{
+			if _, ok := e.nat.TryPut(key, NATEntry{
 				OrigDstIP:   info.DstIP.Unmap(),
 				OrigDstPort: info.DstPort,
 				PID:         pid,
@@ -1712,7 +1811,11 @@ func (e *Engine) runNetworkLoop(ctx context.Context, readyCh chan<- struct{}) {
 				ProxyKey:    dec.Match.ProxyKey,
 				Proxy:       *dec.Match.Proxy,
 				IsSystemDNS: dec.IsSystemDNS,
-			})
+			}); !ok {
+				log.Printf("[WARN]  NAT active 3-tuple conflict on %s:%d -> %s:%d (preserving existing active flow)",
+					info.SrcIP.Unmap(), info.SrcPort, info.DstIP.Unmap(), info.DstPort)
+				continue
+			}
 			ReflectForward(pkt, info, e.redirectPort)
 			addr.SetOutbound(false)
 			e.driver.CalcChecksums(pkt, &addr, 0)
@@ -1905,12 +2008,19 @@ func (e *Engine) serveTCPDNSStream(
 			return
 		}
 
-		// Capture cache generation BEFORE reading config so a concurrent ReloadConfig
-		// can never pair an old config snapshot with the post-reload cache generation.
-		cacheGen := e.dnsCache.Generation()
-		curCfg := e.currentConfig()
-		if curCfg == nil {
+		// Atomically load (config, dnsGen) together so ReloadConfig can never pair a new
+		// config snapshot with an old DNS cache generation (or vice versa).
+		st := e.currentState()
+		var (
+			curCfg   *config.Config
+			cacheGen uint64
+		)
+		if st != nil {
+			curCfg = st.cfg
+			cacheGen = st.dnsGen
+		} else {
 			curCfg = cfg
+			cacheGen = e.dnsCache.Generation()
 		}
 		meta, validMeta := ParseDNSQueryMeta(query)
 
@@ -1994,11 +2104,12 @@ func (e *Engine) serveTCPDNSStream(
 		} else {
 			var hit bool
 			if validMeta {
-				resp, hit = e.dnsCache.GetForQuery(proxyKey, meta)
+				resp, hit = e.dnsCache.GetForQueryGen(cacheGen, proxyKey, meta)
 			}
 			if !hit {
 				useDoH := curCfg.IsDoHUpstream()
 				dohURL := curCfg.EffectiveDoHURL()
+				dohPolicy := curCfg.EffectiveDoHFailoverPolicy()
 				dnsHost, dnsPort := curCfg.EffectiveDNSUpstream()
 
 				var connID uint64
@@ -2027,7 +2138,8 @@ func (e *Engine) serveTCPDNSStream(
 						if dohClientOverride != nil {
 							return QueryDNSOverDoHWithMeta(ctx, dohClientOverride, dohURL, query, 5*time.Second)
 						}
-						return e.queryDoHWithRecovery(ctx, proxyCfg, dohURL, query, 6*time.Second)
+						r, a, _, qErr := e.queryDoHWithRecoveryOutcome(ctx, proxyCfg, dohURL, dohPolicy, query, 6*time.Second)
+						return r, a, qErr
 					}
 					r, qErr := QueryDNSOverTCP(ctx, func(dctx context.Context) (net.Conn, error) {
 						return dialProxy(dctx, proxyCfg, dnsHost, dnsPort)
@@ -2035,15 +2147,15 @@ func (e *Engine) serveTCPDNSStream(
 					return r, 0, qErr
 				}
 				shared := false
-				if e.dnsFlight != nil && validMeta && meta.QDCount == 1 && meta.QClass == 1 && meta.QName != "" {
-					fKey := makeDNSFlightKey(cacheGen, proxyKey, meta.QName, meta.QType)
+				if e.dnsFlight != nil && validMeta && meta.IsCacheableQuery() {
+					fKey := makeDNSFlightKeyForMeta(cacheGen, proxyKey, meta)
 					resp, age, shared, err = e.dnsFlight.Do(ctx, fKey, meta.TxID, doUpstream)
 				} else {
 					resp, age, err = doUpstream()
 				}
 				if err == nil {
 					if validMeta && !shared {
-						e.dnsCache.PutWithMeta(cacheGen, proxyKey, meta.QName, meta.QType, resp, age)
+						e.dnsCache.PutForQuery(cacheGen, proxyKey, meta, resp, age)
 					}
 					resp = applyAgeToDNSResponse(resp, age)
 				}

@@ -231,6 +231,9 @@ func (c *DNSCache) putWithKey(expectedGen uint64, key dnsCacheKey, resp []byte, 
 	if entryGen == 0 {
 		entryGen = curGen
 	}
+	if existing, exists := c.entries[key]; exists && existing.gen > entryGen {
+		return
+	}
 	if len(c.entries) >= dnsCacheMaxEntries {
 		for k, v := range c.entries {
 			if !now.Before(v.expiresAt) {

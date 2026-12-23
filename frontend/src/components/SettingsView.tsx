@@ -4,6 +4,7 @@ import type {
   AppConfig,
   AppStatus,
   CleanupResult,
+  DoHFailoverPolicy,
   SystemDNSMode,
   UnresolvedOwnerPolicy,
 } from '../types';
@@ -47,6 +48,9 @@ export const SettingsView: React.FC<Props> = ({
   const [dnsUpstream, setDnsUpstream] = useState(
     config.dns_upstream || 'https://cloudflare-dns.com/dns-query'
   );
+  const [dohFailoverPolicy, setDohFailoverPolicy] = useState<DoHFailoverPolicy>(
+    config.doh_failover_policy || 'same_provider'
+  );
   const [systemDNSMode, setSystemDNSMode] = useState<SystemDNSMode>(config.system_dns_mode || 'off');
   const [systemDNSProxy, setSystemDNSProxy] = useState(config.system_dns_proxy || '');
   const [directDomainsText, setDirectDomainsText] = useState(
@@ -74,6 +78,7 @@ export const SettingsView: React.FC<Props> = ({
     setUnresolvedPolicy(config.unresolved_owner_policy || 'direct');
     setStrictDualStack(Boolean(config.strict_dual_stack));
     setDnsUpstream(config.dns_upstream || 'https://cloudflare-dns.com/dns-query');
+    setDohFailoverPolicy(config.doh_failover_policy || 'same_provider');
     setSystemDNSMode(config.system_dns_mode || 'off');
     setSystemDNSProxy(config.system_dns_proxy || '');
     setDirectDomainsText((config.system_dns_direct_domains || []).join(', '));
@@ -126,6 +131,7 @@ export const SettingsView: React.FC<Props> = ({
           unresolved_owner_policy: unresolvedPolicy,
           strict_dual_stack: strictDualStack,
           dns_upstream: cleanedDNS || 'https://cloudflare-dns.com/dns-query',
+          doh_failover_policy: dohFailoverPolicy,
           system_dns_mode: systemDNSMode,
           system_dns_proxy: systemDNSProxy,
           system_dns_direct_domains: directDomains.length > 0 ? directDomains : undefined,
@@ -327,6 +333,34 @@ export const SettingsView: React.FC<Props> = ({
                 value={dnsUpstream}
                 onChange={(e) => setDnsUpstream(e.target.value)}
               />
+            </div>
+
+            <div className="setting-row" style={{ opacity: (proxyDNS || systemDNSMode !== 'off') && dnsUpstream.trim().toLowerCase().startsWith('https://') ? 1 : 0.55 }}>
+              <div className="setting-info">
+                <div className="setting-name">DoH 备用端点故障转移策略</div>
+                <div className="setting-desc">
+                  仅对已知公共 DoH 生效（企业/自定义私网 DoH 始终仅请求主站，绝不外泄）。默认仅在<strong>同一服务商</strong>备用节点间切换（如 cloudflare-dns.com → 1.1.1.1）；如需允许切换至其他公共 DoH 服务商（如 dns.google），请显式选择第三档。
+                </div>
+              </div>
+              <div className="segmented">
+                {(
+                  [
+                    ['off', '仅主站'],
+                    ['same_provider', '同服务商备用（默认）'],
+                    ['public', '允许跨服务商公共 DoH'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    disabled={!proxyDNS && systemDNSMode === 'off'}
+                    className={dohFailoverPolicy === val ? 'active' : ''}
+                    onClick={() => setDohFailoverPolicy(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="setting-row">

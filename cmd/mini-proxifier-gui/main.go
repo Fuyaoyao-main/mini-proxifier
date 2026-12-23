@@ -113,6 +113,7 @@ func main() {
 		os.Exit(1)
 	}
 	mgr.SetClearDiskLogFunc(logger.ClearDiskLog)
+	mgr.SetDropQueuedSinkLogsFunc(logger.DropQueuedSinkLogs)
 	mgr.SetOnConfigChange(func(c *config.Config) {
 		logger.SetPersistConnectionDetails(c.PersistConnectionLogs, c.DiagnosticUntilMs)
 	})

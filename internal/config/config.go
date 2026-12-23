@@ -39,6 +39,12 @@ const (
 )
 
 const (
+	DoHFailoverOff          = "off"
+	DoHFailoverSameProvider = "same_provider"
+	DoHFailoverPublic       = "public"
+)
+
+const (
 	CurrentSchemaVersion = 2
 	DefaultDNSUpstream   = "https://cloudflare-dns.com/dns-query"
 )
@@ -120,6 +126,7 @@ type Config struct {
 	UnresolvedOwnerPolicy    string                 `json:"unresolved_owner_policy,omitempty"`
 	StrictDualStack          bool                   `json:"strict_dual_stack,omitempty"`
 	DNSUpstream              string                 `json:"dns_upstream,omitempty"`
+	DoHFailoverPolicy        string                 `json:"doh_failover_policy,omitempty"`
 	SystemDNSMode            string                 `json:"system_dns_mode,omitempty"`
 	SystemDNSProxy           string                 `json:"system_dns_proxy,omitempty"`
 	SystemDNSDirectDomains   []string               `json:"system_dns_direct_domains,omitempty"`
@@ -239,22 +246,48 @@ func (c *Config) EffectiveSystemDNSMode() string {
 	}
 }
 
+// EffectiveDoHFailoverPolicy returns "off", "same_provider" (default), or "public".
+func (c *Config) EffectiveDoHFailoverPolicy() string {
+	if c == nil {
+		return DoHFailoverSameProvider
+	}
+	switch strings.ToLower(strings.TrimSpace(c.DoHFailoverPolicy)) {
+	case DoHFailoverOff:
+		return DoHFailoverOff
+	case DoHFailoverPublic:
+		return DoHFailoverPublic
+	default:
+		return DoHFailoverSameProvider
+	}
+}
+
+func resolveProxyKeyExactFirst(proxies map[string]ProxyConfig, raw string) (string, ProxyConfig, bool) {
+	if raw == "" || len(proxies) == 0 {
+		return "", ProxyConfig{}, false
+	}
+	if p, ok := proxies[raw]; ok {
+		return raw, p, true
+	}
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if p, ok := proxies[trimmed]; ok {
+			return trimmed, p, true
+		}
+	}
+	return "", ProxyConfig{}, false
+}
+
 // ResolveSystemDNSProxy selects the upstream proxy used for Windows Dnscache (svchost.exe) DNS proxying.
 func (c *Config) ResolveSystemDNSProxy() (string, *ProxyConfig) {
 	if c == nil || len(c.Proxies) == 0 {
 		return "", nil
 	}
-	if key := strings.TrimSpace(c.SystemDNSProxy); key != "" {
-		if p, ok := c.Proxies[key]; ok {
-			cp := p
-			return key, &cp
-		}
+	if key, p, ok := resolveProxyKeyExactFirst(c.Proxies, c.SystemDNSProxy); ok {
+		cp := p
+		return key, &cp
 	}
-	if key := strings.TrimSpace(c.DefaultProxy); key != "" {
-		if p, ok := c.Proxies[key]; ok {
-			cp := p
-			return key, &cp
-		}
+	if key, p, ok := resolveProxyKeyExactFirst(c.Proxies, c.DefaultProxy); ok {
+		cp := p
+		return key, &cp
 	}
 	keys := make([]string, 0, len(c.Proxies))
 	for k := range c.Proxies {
@@ -333,9 +366,15 @@ func (c *Config) MergeProxySecrets(existing *Config) {
 	}
 	for k, p := range c.Proxies {
 		action := strings.ToLower(strings.TrimSpace(p.PasswordAction))
-		srcKey := strings.TrimSpace(p.PasswordSourceKey)
+		srcKey := p.PasswordSourceKey
 		if srcKey == "" {
 			srcKey = k
+		} else if existing != nil {
+			if _, ok := existing.Proxies[srcKey]; !ok {
+				if trimmed := strings.TrimSpace(srcKey); trimmed != "" {
+					srcKey = trimmed
+				}
+			}
 		}
 
 		switch action {
@@ -670,6 +709,16 @@ func (c *Config) NormalizeAndValidate() error {
 		c.Proxies[name] = p
 	}
 
+	c.DoHFailoverPolicy = strings.ToLower(strings.TrimSpace(c.DoHFailoverPolicy))
+	if c.DoHFailoverPolicy == "" {
+		c.DoHFailoverPolicy = DoHFailoverSameProvider
+	}
+	switch c.DoHFailoverPolicy {
+	case DoHFailoverOff, DoHFailoverSameProvider, DoHFailoverPublic:
+	default:
+		return fmt.Errorf("invalid doh_failover_policy %q (expected off, same_provider, or public)", c.DoHFailoverPolicy)
+	}
+
 	c.SystemDNSMode = strings.ToLower(strings.TrimSpace(c.SystemDNSMode))
 	if c.SystemDNSMode == "" {
 		c.SystemDNSMode = SystemDNSOff
@@ -679,10 +728,14 @@ func (c *Config) NormalizeAndValidate() error {
 	default:
 		return fmt.Errorf("invalid system_dns_mode %q (expected off, split, or proxy_all)", c.SystemDNSMode)
 	}
-	c.SystemDNSProxy = strings.TrimSpace(c.SystemDNSProxy)
 	if c.SystemDNSProxy != "" {
-		if _, ok := c.Proxies[c.SystemDNSProxy]; !ok {
-			return fmt.Errorf("system_dns_proxy %q is not defined", c.SystemDNSProxy)
+		if resolved, _, ok := resolveProxyKeyExactFirst(c.Proxies, c.SystemDNSProxy); ok {
+			c.SystemDNSProxy = resolved
+		} else {
+			c.SystemDNSProxy = strings.TrimSpace(c.SystemDNSProxy)
+			if c.SystemDNSProxy != "" {
+				return fmt.Errorf("system_dns_proxy %q is not defined", c.SystemDNSProxy)
+			}
 		}
 	}
 	if c.SystemDNSMode != SystemDNSOff && len(c.Proxies) == 0 {

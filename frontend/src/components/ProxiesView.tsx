@@ -84,10 +84,13 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
     for (const [k] of entries) {
       const usage = getProxyUsageSummary(config, k);
       const fullPreview = previewSwitchProxy(config, k, DEFAULT_SWITCH_PROXY_OPTIONS);
-      const isAllPrimary = fullPreview.totalChanges === 0 && usage.totalReferences > 0;
+      const isAllPrimary =
+        fullPreview.totalChanges === 0 && !fullPreview.systemDNSEffectiveChanged && usage.totalReferences > 0;
       const parts: string[] = [];
       if (usage.isDefaultProxy) parts.push('默认兜底代理');
-      if (usage.isSystemDNSProxy) parts.push('系统 DNS 代理');
+      if (usage.isSystemDNSProxy) {
+        parts.push(usage.isSystemDNSAutoEffective ? '系统 DNS 代理（自动跟随）' : '系统 DNS 代理');
+      }
       if (usage.activeRuleCount > 0) parts.push(`${usage.activeRuleCount} 条当前代理规则`);
       if (usage.profileCount > 0) parts.push(`${usage.profileCount} 个配置方案`);
       map[k] = {
@@ -524,7 +527,9 @@ export const ProxiesView: React.FC<Props> = ({ config, onSaveConfig, onError }) 
                                   <span className="proxy-usage-tag proxy-usage-tag-accent">默认</span>
                                 )}
                                 {usage.isSystemDNSProxy && (
-                                  <span className="proxy-usage-tag proxy-usage-tag-accent">DNS</span>
+                                  <span className="proxy-usage-tag proxy-usage-tag-accent">
+                                    {usage.isSystemDNSAutoEffective ? 'DNS(自动)' : 'DNS'}
+                                  </span>
                                 )}
                                 {usage.activeRuleCount > 0 && (
                                   <span className="proxy-usage-tag">规则×{usage.activeRuleCount}</span>

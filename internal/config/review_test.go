@@ -211,3 +211,144 @@ func TestSystemDNSNonOffModesRequireAtLeastOneProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestDoHFailoverPolicyValidationAndDefault(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("default config failed validation: %v", err)
+	}
+	if cfg.EffectiveDoHFailoverPolicy() != DoHFailoverSameProvider {
+		t.Fatalf("expected default doh_failover_policy=%q, got %q", DoHFailoverSameProvider, cfg.EffectiveDoHFailoverPolicy())
+	}
+
+	for _, valid := range []string{DoHFailoverOff, DoHFailoverSameProvider, DoHFailoverPublic} {
+		c := DefaultConfig()
+		c.DoHFailoverPolicy = valid
+		if err := c.NormalizeAndValidate(); err != nil {
+			t.Fatalf("valid doh_failover_policy %q rejected: %v", valid, err)
+		}
+		if c.EffectiveDoHFailoverPolicy() != valid {
+			t.Fatalf("EffectiveDoHFailoverPolicy() = %q, want %q", c.EffectiveDoHFailoverPolicy(), valid)
+		}
+	}
+
+	bad := DefaultConfig()
+	bad.DoHFailoverPolicy = "invalid_policy"
+	if err := bad.NormalizeAndValidate(); err == nil {
+		t.Fatal("invalid doh_failover_policy was accepted")
+	}
+}
+
+func TestSpacedProxyKeyPreservedInValidationAndSystemDNSResolution(t *testing.T) {
+	spacedKey := " my_proxy "
+	cfg := DefaultConfig()
+	cfg.Proxies = map[string]ProxyConfig{
+		spacedKey: {Type: "socks5", Address: "127.0.0.1:7890"},
+		"other":   {Type: "socks5", Address: "127.0.0.1:7891"},
+	}
+	cfg.DefaultAction = ActionProxy
+	cfg.DefaultProxy = spacedKey
+	cfg.SystemDNSMode = SystemDNSSplit
+	cfg.SystemDNSProxy = spacedKey
+	cfg.Rules = []Rule{}
+
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("hand-written spaced proxy key failed validation: %v", err)
+	}
+	if cfg.SystemDNSProxy != spacedKey {
+		t.Fatalf("SystemDNSProxy was mangled to %q, want %q", cfg.SystemDNSProxy, spacedKey)
+	}
+	if gotKey, gotProxy := cfg.ResolveSystemDNSProxy(); gotKey != spacedKey || gotProxy == nil || gotProxy.Address != "127.0.0.1:7890" {
+		t.Fatalf("ResolveSystemDNSProxy() = (%q, %+v), want %q", gotKey, gotProxy, spacedKey)
+	}
+
+	// Auto mode (SystemDNSProxy == "") must also resolve spaced DefaultProxy accurately.
+	cfg.SystemDNSProxy = ""
+	if gotKey, gotProxy := cfg.ResolveSystemDNSProxy(); gotKey != spacedKey || gotProxy == nil || gotProxy.Address != "127.0.0.1:7890" {
+		t.Fatalf("auto ResolveSystemDNSProxy() with spaced DefaultProxy = (%q, %+v), want %q", gotKey, gotProxy, spacedKey)
+	}
+}
+
+func TestFrontendProxySwitchParityWithGoResolveSystemDNSProxy(t *testing.T) {
+	// Verify JSON configurations produced by frontend applySwitchProxy (auto DNS keep vs follow + spaced keys)
+	// load cleanly and resolve to the exact effective DNS proxy previewed by the frontend.
+	cases := []struct {
+		name               string
+		jsonPayload        string
+		wantDefaultProxy   string
+		wantSystemDNSProxy string
+		wantResolvedDNS    string
+	}{
+		{
+			name: "audit_01_unchecked_system_dns_pins_previous_auto_node",
+			jsonPayload: `{
+				"schema_version": 2, "redirect_port": 38990, "bypass_private_ips": true,
+				"sniff_sni": true, "sniff_timeout_ms": 250, "log_level": "info",
+				"system_dns_mode": "split", "system_dns_proxy": "A",
+				"default_action": "proxy", "default_proxy": "B",
+				"proxies": {
+					"A": {"type": "socks5", "address": "127.0.0.1:7890"},
+					"B": {"type": "socks5", "address": "127.0.0.1:7891"}
+				},
+				"rules": []
+			}`,
+			wantDefaultProxy:   "B",
+			wantSystemDNSProxy: "A",
+			wantResolvedDNS:    "A",
+		},
+		{
+			name: "audit_01_explicit_follow_default_tracks_new_default",
+			jsonPayload: `{
+				"schema_version": 2, "redirect_port": 38990, "bypass_private_ips": true,
+				"sniff_sni": true, "sniff_timeout_ms": 250, "log_level": "info",
+				"system_dns_mode": "split", "system_dns_proxy": "",
+				"default_action": "proxy", "default_proxy": "B",
+				"proxies": {
+					"A": {"type": "socks5", "address": "127.0.0.1:7890"},
+					"B": {"type": "socks5", "address": "127.0.0.1:7891"}
+				},
+				"rules": []
+			}`,
+			wantDefaultProxy:   "B",
+			wantSystemDNSProxy: "",
+			wantResolvedDNS:    "B",
+		},
+		{
+			name: "audit_05_9_spaced_keys_pinned_and_resolved",
+			jsonPayload: `{
+				"schema_version": 2, "redirect_port": 38990, "bypass_private_ips": true,
+				"sniff_sni": true, "sniff_timeout_ms": 250, "log_level": "info",
+				"system_dns_mode": "split", "system_dns_proxy": " A ",
+				"default_action": "proxy", "default_proxy": " B ",
+				"proxies": {
+					" A ": {"type": "socks5", "address": "127.0.0.1:7890"},
+					" B ": {"type": "socks5", "address": "127.0.0.1:7891"}
+				},
+				"rules": []
+			}`,
+			wantDefaultProxy:   " B ",
+			wantSystemDNSProxy: " A ",
+			wantResolvedDNS:    " A ",
+		},
+	}
+
+	dir := t.TempDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.jsonPayload), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := Load(p)
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			gotKey, gotProxy := loaded.ResolveSystemDNSProxy()
+			if loaded.DefaultProxy != tc.wantDefaultProxy || loaded.SystemDNSProxy != tc.wantSystemDNSProxy || gotKey != tc.wantResolvedDNS || gotProxy == nil {
+				t.Fatalf("got default=%q sysdns=%q resolved=%q (proxy=%v); want default=%q sysdns=%q resolved=%q",
+					loaded.DefaultProxy, loaded.SystemDNSProxy, gotKey, gotProxy,
+					tc.wantDefaultProxy, tc.wantSystemDNSProxy, tc.wantResolvedDNS)
+			}
+		})
+	}
+}

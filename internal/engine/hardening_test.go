@@ -92,10 +92,10 @@ func (f *fakePacketHandle) Close() error {
 }
 
 type fakeDriver struct {
-	mu           sync.Mutex
-	openFilters  []string
-	sockHandle   *fakePacketHandle
-	netHandle    *fakePacketHandle
+	mu          sync.Mutex
+	openFilters []string
+	sockHandle  *fakePacketHandle
+	netHandle   *fakePacketHandle
 }
 
 func (d *fakeDriver) Init() error { return nil }
@@ -387,20 +387,36 @@ func TestNATGenerationTokenPreventsPortReuseCorruption(t *testing.T) {
 		t.Fatal("LookupReverse accepted mismatched OrigDstIP")
 	}
 
-	// 2. New connection reuses the exact same ClientIP:ClientPort for dstB (gen2).
+	// 2. Concurrent flow sharing ClientIP:ClientPort to distinct destination dstB coexists without clobbering dstA.
 	gen2 := nat.Put(key, NATEntry{OrigDstIP: dstB, OrigDstPort: 8443, ProcName: "new.exe"})
 	snap2, ok := nat.Claim(key, dstB)
 	if !ok || snap2.Gen != gen2 || gen2 == gen1 {
 		t.Fatalf("new claim failed: ok=%v gen1=%d gen2=%d", ok, gen1, gen2)
 	}
-
-	// 3. Delayed close of old connection (gen1) MUST NOT deactivate or close gen2.
-	if nat.MarkInactiveClosed(key, gen1) {
-		t.Fatal("stale gen1 MarkInactiveClosed unexpectedly succeeded against gen2")
+	if revA, ok := nat.LookupReverse(key.ClientIP, key.ClientPort, dstA, false); !ok || !revA.Active || revA.Gen != gen1 {
+		t.Fatalf("active dstA entry was overwritten by dstB: ok=%v rev=%+v", ok, revA)
 	}
-	cur, ok := nat.GetSnapshot(key)
-	if !ok || !cur.Active || cur.Gen != gen2 || cur.OrigDstIP != dstB {
-		t.Fatalf("gen2 entry was corrupted by stale gen1 close: %+v", cur)
+
+	// 3. Closing gen1 releases ONLY dstA while leaving active dstB untouched.
+	if !nat.MarkInactiveClosed(key, gen1) {
+		t.Fatal("expected MarkInactiveClosed(gen1) to release dstA")
+	}
+	curB, ok := nat.GetSnapshotForDest(key, dstB)
+	if !ok || !curB.Active || curB.Gen != gen2 || curB.OrigDstIP != dstB {
+		t.Fatalf("gen2 entry was corrupted by closing gen1: %+v", curB)
+	}
+
+	// 4. Reusing (key, dstA) after gen1 became inactive creates gen3; delayed stale gen1 release MUST fail.
+	gen3 := nat.Put(key, NATEntry{OrigDstIP: dstA, OrigDstPort: 9443, ProcName: "reused.exe"})
+	if _, ok := nat.Claim(key, dstA); !ok || gen3 <= gen2 {
+		t.Fatalf("reused dstA claim failed: gen3=%d gen2=%d", gen3, gen2)
+	}
+	if nat.MarkInactiveClosed(key, gen1) {
+		t.Fatal("stale gen1 MarkInactiveClosed unexpectedly succeeded against gen3")
+	}
+	curA, ok := nat.GetSnapshotForDest(key, dstA)
+	if !ok || !curA.Active || curA.Gen != gen3 || curA.OrigDstPort != 9443 {
+		t.Fatalf("gen3 entry was corrupted by stale gen1 close: %+v", curA)
 	}
 }
 

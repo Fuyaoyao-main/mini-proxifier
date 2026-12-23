@@ -47,33 +47,33 @@ type CleanupResult struct {
 }
 
 type Status struct {
-	Version               string            `json:"version"`
-	PID                   int               `json:"pid"`
-	IsAdmin               bool              `json:"is_admin"`
-	EngineRunning         bool              `json:"engine_running"`
-	EngineError           string            `json:"engine_error,omitempty"`
-	StartedAt             int64             `json:"started_at,omitempty"`
-	ConfigPath            string            `json:"config_path"`
-	LogPath               string            `json:"log_path"`
-	DiskLogSizeBytes      int64             `json:"disk_log_size_bytes"`
-	WinDivertReady        bool              `json:"windivert_ready"`
-	WinDivertError        string            `json:"windivert_error,omitempty"`
-	ActiveRedirectPt      uint16            `json:"active_redirect_port,omitempty"`
-	IPv6Supported         bool              `json:"ipv6_supported"`
-	IPv6Warning           string            `json:"ipv6_warning,omitempty"`
-	SendErrors            int64             `json:"send_errors"`
-	LastSendError         string            `json:"last_send_error,omitempty"`
-	UnresolvedOwnerCount  int64             `json:"unresolved_owner_count"`
-	SysProxyEnabled       bool              `json:"sys_proxy_enabled"`
-	SysProxyServer        string            `json:"sys_proxy_server,omitempty"`
-	SysProxyGuardActive   bool              `json:"sys_proxy_guard_active"`
-	SysProxySuppressed    int64             `json:"sys_proxy_suppressed"`
-	SysProxyError         string            `json:"sys_proxy_error,omitempty"`
-	SysProxyConflict      string            `json:"sys_proxy_conflict,omitempty"`
-	ConfigVersion         uint64            `json:"config_version"`
-	SavedConfigVersion    uint64            `json:"saved_config_version"`
-	AppliedConfigVersion  uint64            `json:"applied_config_version"`
-	Summary               telemetry.Summary `json:"summary"`
+	Version              string            `json:"version"`
+	PID                  int               `json:"pid"`
+	IsAdmin              bool              `json:"is_admin"`
+	EngineRunning        bool              `json:"engine_running"`
+	EngineError          string            `json:"engine_error,omitempty"`
+	StartedAt            int64             `json:"started_at,omitempty"`
+	ConfigPath           string            `json:"config_path"`
+	LogPath              string            `json:"log_path"`
+	DiskLogSizeBytes     int64             `json:"disk_log_size_bytes"`
+	WinDivertReady       bool              `json:"windivert_ready"`
+	WinDivertError       string            `json:"windivert_error,omitempty"`
+	ActiveRedirectPt     uint16            `json:"active_redirect_port,omitempty"`
+	IPv6Supported        bool              `json:"ipv6_supported"`
+	IPv6Warning          string            `json:"ipv6_warning,omitempty"`
+	SendErrors           int64             `json:"send_errors"`
+	LastSendError        string            `json:"last_send_error,omitempty"`
+	UnresolvedOwnerCount int64             `json:"unresolved_owner_count"`
+	SysProxyEnabled      bool              `json:"sys_proxy_enabled"`
+	SysProxyServer       string            `json:"sys_proxy_server,omitempty"`
+	SysProxyGuardActive  bool              `json:"sys_proxy_guard_active"`
+	SysProxySuppressed   int64             `json:"sys_proxy_suppressed"`
+	SysProxyError        string            `json:"sys_proxy_error,omitempty"`
+	SysProxyConflict     string            `json:"sys_proxy_conflict,omitempty"`
+	ConfigVersion        uint64            `json:"config_version"`
+	SavedConfigVersion   uint64            `json:"saved_config_version"`
+	AppliedConfigVersion uint64            `json:"applied_config_version"`
+	Summary              telemetry.Summary `json:"summary"`
 }
 
 // Manager coordinates config persistence, telemetry, and Engine start/stop/hot-reload
@@ -104,12 +104,13 @@ type Manager struct {
 	lastDiskHash     [32]byte
 	hasDiskHash      bool
 
-	onStateChange  func()
-	onConfigChange func(*config.Config)
-	clearDiskLogFn func() error
-	unloadDriverFn func() (windivert.UnloadResult, error)
-	isAdminFn      func() bool
-	newEngineFn    func(cfg *config.Config, store *telemetry.Store, onChg func()) *engine.Engine
+	onStateChange        func()
+	onConfigChange       func(*config.Config)
+	clearDiskLogFn       func() error
+	dropQueuedSinkLogsFn func()
+	unloadDriverFn       func() (windivert.UnloadResult, error)
+	isAdminFn            func() bool
+	newEngineFn          func(cfg *config.Config, store *telemetry.Store, onChg func()) *engine.Engine
 }
 
 func NewManager(cfgPath, logPath string, store *telemetry.Store) (*Manager, error) {
@@ -189,6 +190,24 @@ func (m *Manager) SetClearDiskLogFunc(fn func() error) {
 	m.mu.Lock()
 	m.clearDiskLogFn = fn
 	m.mu.Unlock()
+}
+
+func (m *Manager) SetDropQueuedSinkLogsFunc(fn func()) {
+	m.mu.Lock()
+	m.dropQueuedSinkLogsFn = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) ClearMemoryLogs() {
+	m.mu.RLock()
+	dropFn := m.dropQueuedSinkLogsFn
+	m.mu.RUnlock()
+	if dropFn != nil {
+		dropFn()
+	}
+	if m.store != nil {
+		m.store.ClearLogs()
+	}
 }
 
 func (m *Manager) ClearDiskLog() error {

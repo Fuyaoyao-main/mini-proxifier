@@ -525,7 +525,7 @@ func (s *Server) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s.mgr.Store().ClearLogs()
+	s.mgr.ClearMemoryLogs()
 	s.broadcastWake()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -611,8 +611,13 @@ func (s *Server) handleEmergencyCleanup(w http.ResponseWriter, r *http.Request) 
 		code = http.StatusInternalServerError
 	}
 	writeJSON(w, code, map[string]any{
-		"ok":      res.OK,
-		"error":   func() string { if !res.OK { return res.Message }; return "" }(),
+		"ok": res.OK,
+		"error": func() string {
+			if !res.OK {
+				return res.Message
+			}
+			return ""
+		}(),
 		"output":  res.Message,
 		"cleanup": res,
 		"status":  s.mgr.Status(),

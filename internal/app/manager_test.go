@@ -198,3 +198,31 @@ func TestManagerCrossInstanceStaleWriterRejected(t *testing.T) {
 		t.Fatalf("merged final config mismatch: port=%d sniff=%d", finalCfg.RedirectPort, finalCfg.SniffTimeoutMs)
 	}
 }
+
+func TestManagerClearMemoryLogsDropsQueuedSink(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	store := telemetry.NewStore()
+	defer store.Close()
+
+	mgr, err := NewManager(cfgPath, "", store)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	dropped := false
+	mgr.SetDropQueuedSinkLogsFunc(func() {
+		dropped = true
+	})
+	store.AddLog("INFO", "before-clear-entry")
+	if len(store.Logs(0)) == 0 {
+		t.Fatal("expected initial log entry")
+	}
+
+	mgr.ClearMemoryLogs()
+	if !dropped {
+		t.Fatal("ClearMemoryLogs did not invoke DropQueuedSinkLogs hook")
+	}
+	if got := store.Logs(0); len(got) != 0 {
+		t.Fatalf("expected store logs empty after ClearMemoryLogs, got %d", len(got))
+	}
+}
