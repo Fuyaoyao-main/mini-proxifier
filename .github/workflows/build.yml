@@ -55,7 +55,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test src/utils/ports.test.mjs
+          node --test src/utils/ports.test.mjs src/utils/proxySwitch.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -93,7 +93,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:CGO_ENABLED = "0"
-          $ver = "0.5.1"
+          $ver = "0.6.0"
           if ($env:GITHUB_REF_NAME -match '^v(.+)$') {
             $ver = $Matches[1]
           }

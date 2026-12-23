@@ -5,24 +5,29 @@
 
 Mini-Proxifier 是 Windows 上按进程规则选择 TCP 直连、代理或阻断的轻量级开源桌面工具（基于 **纯 Go 零 CGO + WinDivert 2.2 + Microsoft WebView2**）。
 
-> **适用边界与透明说明**：运行时，WinDivert 会将匹配过滤条件的非回环出站 TCP 和 UDP 交给本程序做进程判定，因此未命中代理规则的出站流量也会经由本程序快速回注（入站与回环流量不经过用户态）。UDP 仅支持针对规则的放行、阻断与 DNS 转发。可选的系统 DNS 分流（默认关闭）开启后会影响使用 Windows 共享解析服务（`svchost.exe` / Dnscache）的应用。部分瞬时连接若无法解析进程归属，会按 `unresolved_owner_policy` 策略处理（默认直连，可设为阻断），请勿将其当作内核级断网保护或强制隔离工具。
+> **适用边界与透明说明**：运行时，WinDivert 会将匹配过滤条件的非回环出站单播 TCP 和 UDP 交给本程序做进程判定（DHCP/DHCPv6、广播、组播、Link-Local 与 mDNS/SSDP/LLMNR/NetBIOS 等接口作用域流量在内核层直接跳过，不经用户态重注入），因此未命中代理规则的普通出站流量也会经由本程序快速回注（入站与回环流量不经过用户态）。UDP 仅支持针对规则的放行、阻断与 DNS 转发。可选的系统 DNS 分流（默认关闭）开启后会影响使用 Windows 共享解析服务（`svchost.exe` / Dnscache）的应用。部分瞬时连接若无法解析进程归属，会按 `unresolved_owner_policy` 策略处理（默认直连，可设为阻断），请勿将其当作内核级断网保护或强制隔离工具。
 
 ---
 
 ## 核心特性
 
-- **进程级 TCP 分流（SOCKS5 / HTTP CONNECT）**：按进程名、完整路径通配符及目标端口自上而下匹配，支持 `proxy`、`direct`、`block` 三种动作与多方案管理。
-- **WinDivert 2.2 `streamdump` 地址翻转 NAT**：复用 Windows 原生 TCP 协议栈，支持 IPv4 / IPv6（若本机 IPv6 监听不可用，自动收窄过滤器为 IPv4-only 并在界面明示，或启用严格双栈模式拒绝启动）。
+- **进程级 TCP 分流（SOCKS5 / HTTP CONNECT）**：按进程名、完整路径通配符及目标端口自上而下匹配，支持 `proxy`、`direct`、`block` 三种动作与多方案管理；内置 `NtQuerySystemInformation` 回退机制以识别受保护的 Windows 系统服务进程。
+- **WinDivert 2.2 `streamdump` 地址翻转 NAT**：复用 Windows 原生 TCP 协议栈，支持 IPv4 / IPv6（若本机 IPv6 监听不可用，自动收窄过滤器为 IPv4-only 并在界面明示，或启用严格双栈模式拒绝启动），并在内核过滤层直接放过 DHCP/广播/组播/链路本地流量以兼容多网卡与虚拟机环境。
 - **无损 TLS SNI & HTTP Host 域名嗅探**：支持跨 TCP 分片增补读取，仅在确认完整合法主机名后交由上游代理远程解析，未确认时安全回退原目标 IP，且完整回放首包字节。
-- **可选防泄露增强（显式配置、边界透明）**：
+- **可选防泄露与高可用 DNS 增强（显式配置、边界透明）**：
   - 代理进程 UDP 443（QUIC）阻断与公网非 DNS UDP 阻断（显式 `block` 规则始终优先于代理兼容性开关）；
-  - 代理进程 UDP/TCP 53 DNS 经由上游 DoH 或 TCP-over-Proxy 转发，内置遵循 TTL/SOA 规范的内存缓存；
+  - 代理进程 UDP/TCP 53 DNS 经由上游 DoH 或 TCP-over-Proxy 转发，内置遵循 TTL/SOA 规范的内存缓存、Singleflight 并发查询合并、公共 DoH 多端点自动故障转移与启动异步探活；
   - 可选 Windows 共享 DNS（`svchost.exe`）接管（**默认关闭**，开启前明示影响范围，UDP 与 TCP 逐条查询共用同一分流判定）；
   - 可选 Windows 手动代理开关（`HKCU\...\ProxyEnable`）接管守卫：先注册监听就绪再修改开关，停止时检测外部并发改写冲突后再还原。
+- **代理节点管理与一键切换**：
+  - 支持经由代理查询节点出口 IP / 地理归属 / ASN 及检测 Google `.com.hk` 区域重定向；
+  - 代理卡片展示规则与方案引用徽标，支持一键批量切换默认代理、活跃规则、系统 DNS 及所有方案引用。
 - **本机受控管理接口与凭据保护**：
   - 管理界面仅绑定本机回环地址，禁用开发跨域放行，校验 `Host` 与跨来源保护，通过 WebView2 原生通道交换 `HttpOnly + SameSite=Strict` 会话与 CSRF 令牌；
   - 上游代理密码落盘使用当前用户范围的 Windows DPAPI 加密，API 响应永不回传密码原文。
 - **原生桌面 GUI + 系统托盘 + 命令行双形态**：实时连接监控、60s 流量折线图、运行中进程选择器、分阶段代理连通性测速、容量轮换日志与真实状态回报的驱动急救脚本。
+
+查看各版本详细变更记录请见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

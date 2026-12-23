@@ -26,7 +26,7 @@ import { SettingsView } from './components/SettingsView';
 type NavTab = 'connections' | 'rules' | 'proxies' | 'logs' | 'settings';
 
 const emptyStatus: AppStatus = {
-  version: '0.5.1',
+  version: '0.6.0',
   pid: 0,
   is_admin: false,
   engine_running: false,
