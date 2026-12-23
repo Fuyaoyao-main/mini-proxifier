@@ -394,6 +394,26 @@ func (e *Engine) startupAborted(runCtx context.Context) (bool, error) {
 	return false, nil
 }
 
+const (
+	// WinDivert NETWORK-layer sub-filters excluding interface-scoped traffic (DHCP/DHCPv6,
+	// broadcast, multicast, link-local, unspecified addresses, and LAN discovery protocols).
+	// On WINDIVERT_LAYER_NETWORK, WinDivertSend ignores Network.IfIdx for outbound packets
+	// (WFP FwpsInjectNetworkSendAsync), so capturing and re-injecting these packets strips
+	// their adapter binding and breaks multi-homed DHCP leases (e.g. VMware VMnet) and LAN
+	// discovery.
+	winDivertIPv4Filter = "ip and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and ip.DstAddr < 224.0.0.0 and (ip.DstAddr < 169.254.0.0 or ip.DstAddr > 169.254.255.255)"
+	winDivertIPv6Filter = "ipv6 and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.SrcAddr < fe80:: and ipv6.DstAddr < fe80::"
+	winDivertL4Filter   = "(tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and udp.SrcPort != 67 and udp.SrcPort != 68 and udp.DstPort != 137 and udp.DstPort != 138 and udp.DstPort != 546 and udp.DstPort != 547 and udp.SrcPort != 546 and udp.SrcPort != 547 and udp.DstPort != 1900 and udp.DstPort != 5353 and udp.DstPort != 5355))"
+)
+
+// buildNetworkFilter constructs the WinDivert NETWORK-layer filter expression.
+func buildNetworkFilter(ipv6Supported bool) string {
+	if !ipv6Supported {
+		return "outbound and !loopback and " + winDivertIPv4Filter + " and " + winDivertL4Filter
+	}
+	return "outbound and !loopback and ((" + winDivertIPv4Filter + ") or (" + winDivertIPv6Filter + ")) and " + winDivertL4Filter
+}
+
 // Run starts listeners first, opens WinDivert handles last and immediately begins draining packets,
 // activates optional system proxy guard only after packet loops are live, and performs deduplicated
 // async upstream reachability probes bound to ctx.
@@ -428,7 +448,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	ln6, err6 := e.listenFn("tcp6", addr6Str)
 	ipv6Supported := err6 == nil
 	ipv6Warn := ""
-	netFilter := "outbound and !loopback and (tcp or udp)"
 	if err6 != nil {
 		if cfg.StrictDualStack {
 			_ = ln4.Close()
@@ -437,10 +456,10 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		ipv6Warn = fmt.Sprintf("IPv6 listener %s unavailable (%v); narrowed WinDivert filter to IPv4-only", addr6Str, err6)
 		log.Printf("[WARN]  %s", ipv6Warn)
-		netFilter = "outbound and !loopback and ip and (tcp or udp)"
 	} else {
 		e.ln6 = ln6
 	}
+	netFilter := buildNetworkFilter(ipv6Supported)
 	e.healthMu.Lock()
 	e.ipv6Supported = ipv6Supported
 	e.ipv6Warning = ipv6Warn
@@ -945,6 +964,20 @@ type udpDecision struct {
 	BlockReason string
 }
 
+// isBypassedLocalUDP reports whether a UDP packet belongs to interface-scoped LAN control,
+// DHCP/DHCPv6, broadcast, multicast, link-local, or unspecified traffic that must never be
+// dropped or hijacked (defense-in-depth mirror of the WinDivert kernel filter).
+func isBypassedLocalUDP(uinfo UDPPacketInfo) bool {
+	return IsLocalControlUDPPort(uinfo.DstPort) ||
+		IsDHCPUDPPort(uinfo.SrcPort) ||
+		uinfo.SrcIP.IsUnspecified() ||
+		uinfo.DstIP.IsMulticast() ||
+		uinfo.DstIP.IsLinkLocalUnicast() ||
+		uinfo.DstIP.IsLinkLocalMulticast() ||
+		uinfo.DstIP.IsUnspecified() ||
+		uinfo.DstIP == ipv4Broadcast
+}
+
 // decideUDP evaluates outbound UDP routing with strict precedence:
 // 1. Explicit LAN control/broadcast/multicast/link-local allowlist.
 // 2. Self / local upstream proxy loop protection.
@@ -961,12 +994,7 @@ func decideUDP(
 	qmeta *DNSQueryMeta,
 ) udpDecision {
 	// Never interfere with LAN discovery / DHCP / broadcast / multicast / link-local UDP traffic.
-	if IsLocalControlUDPPort(uinfo.DstPort) ||
-		uinfo.DstIP.IsMulticast() ||
-		uinfo.DstIP.IsLinkLocalUnicast() ||
-		uinfo.DstIP.IsLinkLocalMulticast() ||
-		uinfo.DstIP.IsUnspecified() ||
-		uinfo.DstIP == ipv4Broadcast {
+	if isBypassedLocalUDP(uinfo) {
 		return udpDecision{Kind: udpActionDirect}
 	}
 
@@ -1152,12 +1180,7 @@ func decideTCP(
 
 func (e *Engine) handleUDP(ctx context.Context, pkt []byte, uinfo UDPPacketInfo, addr *windivert.Address) {
 	// Fast path: LAN control / broadcast / multicast / link-local.
-	if IsLocalControlUDPPort(uinfo.DstPort) ||
-		uinfo.DstIP.IsMulticast() ||
-		uinfo.DstIP.IsLinkLocalUnicast() ||
-		uinfo.DstIP.IsLinkLocalMulticast() ||
-		uinfo.DstIP.IsUnspecified() ||
-		uinfo.DstIP == ipv4Broadcast {
+	if isBypassedLocalUDP(uinfo) {
 		e.sendNetPacket(pkt, addr)
 		return
 	}

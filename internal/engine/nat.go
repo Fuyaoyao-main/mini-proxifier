@@ -255,6 +255,16 @@ func IsLocalControlUDPPort(port uint16) bool {
 	}
 }
 
+// IsDHCPUDPPort reports whether port is a DHCPv4 or DHCPv6 client/server port.
+func IsDHCPUDPPort(port uint16) bool {
+	switch port {
+	case 67, 68, 546, 547:
+		return true
+	default:
+		return false
+	}
+}
+
 // NATKey identifies the reflected client endpoint (ClientIP:ClientPort).
 // Combined with OrigDstIP verification and a unique per-connection generation token (Gen),
 // reverse reflection, accept claiming, and deferred close cannot alias across reused ports.

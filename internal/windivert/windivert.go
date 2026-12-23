@@ -195,6 +195,8 @@ var (
 	procClose         *syscall.Proc
 	procSetParam      *syscall.Proc
 	procCalcChecksums *syscall.Proc
+	procCompileFilter *syscall.Proc
+	procEvalFilter    *syscall.Proc
 )
 
 // CheckDriverFiles verifies that WinDivert.dll and WinDivert64.sys both exist as regular files
@@ -277,7 +279,7 @@ func Init(dllPath string) error {
 		return p, nil
 	}
 
-	var pOpen, pRecv, pSend, pShutdown, pClose, pSetParam, pCalc *syscall.Proc
+	var pOpen, pRecv, pSend, pShutdown, pClose, pSetParam, pCalc, pCompile, pEval *syscall.Proc
 	if pOpen, err = find("WinDivertOpen"); err != nil {
 		return err
 	}
@@ -299,6 +301,12 @@ func Init(dllPath string) error {
 	if pCalc, err = find("WinDivertHelperCalcChecksums"); err != nil {
 		return err
 	}
+	if pCompile, err = find("WinDivertHelperCompileFilter"); err != nil {
+		return err
+	}
+	if pEval, err = find("WinDivertHelperEvalFilter"); err != nil {
+		return err
+	}
 
 	procOpen = pOpen
 	procRecv = pRecv
@@ -307,6 +315,8 @@ func Init(dllPath string) error {
 	procClose = pClose
 	procSetParam = pSetParam
 	procCalcChecksums = pCalc
+	procCompileFilter = pCompile
+	procEvalFilter = pEval
 	dllLoaded = true
 	return nil
 }
@@ -429,4 +439,60 @@ func CalcChecksums(pkt []byte, addr *Address, flags uint64) bool {
 		uintptr(flags),
 	)
 	return r1 != 0
+}
+
+// CompileFilter validates a WinDivert filter expression in user space via WinDivertHelperCompileFilter
+// without opening a kernel driver handle. Init must have succeeded first.
+func CompileFilter(filter string, layer Layer) error {
+	if procCompileFilter == nil {
+		return fmt.Errorf("WinDivert.dll not initialized")
+	}
+	fBytes, err := syscall.BytePtrFromString(filter)
+	if err != nil {
+		return err
+	}
+	var errPos uint32
+	r1, _, lastErr := procCompileFilter.Call(
+		uintptr(unsafe.Pointer(fBytes)),
+		uintptr(layer),
+		0,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&errPos)),
+	)
+	if r1 == 0 {
+		return fmt.Errorf("WinDivertHelperCompileFilter(layer=%d) failed at pos %d: %w", layer, errPos, lastErr)
+	}
+	return nil
+}
+
+// EvalFilter evaluates a compiled or raw WinDivert filter string against a packet and address
+// in user space via WinDivertHelperEvalFilter. Init must have succeeded first.
+func EvalFilter(filter string, pkt []byte, addr *Address) (bool, error) {
+	if procEvalFilter == nil {
+		return false, fmt.Errorf("WinDivert.dll not initialized")
+	}
+	if len(pkt) == 0 {
+		return false, fmt.Errorf("WinDivertHelperEvalFilter: empty packet buffer")
+	}
+	if addr == nil {
+		return false, fmt.Errorf("WinDivertHelperEvalFilter: nil address")
+	}
+	fBytes, err := syscall.BytePtrFromString(filter)
+	if err != nil {
+		return false, err
+	}
+	r1, _, lastErr := procEvalFilter.Call(
+		uintptr(unsafe.Pointer(fBytes)),
+		uintptr(unsafe.Pointer(&pkt[0])),
+		uintptr(uint32(len(pkt))),
+		uintptr(unsafe.Pointer(addr)),
+	)
+	if r1 != 0 {
+		return true, nil
+	}
+	if errno, ok := lastErr.(syscall.Errno); ok && errno == 0 {
+		return false, nil
+	}
+	return false, fmt.Errorf("WinDivertHelperEvalFilter: %w", lastErr)
 }
