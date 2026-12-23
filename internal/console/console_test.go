@@ -47,10 +47,17 @@ func TestSafeAsyncLoggerRotationAndClearDisk(t *testing.T) {
 	logger := NewSafeAsyncLogger(logPath, nil, 128)
 	logger.SetPersistConnectionDetails(false, time.Now().Add(time.Minute).UnixMilli())
 
-	for i := 0; i < 10; i++ {
+	const lines = 10
+	for i := 0; i < lines; i++ {
 		_, _ = logger.Write([]byte("[PROXY] test-line-for-rotation-check-0123456789\n"))
 	}
-	time.Sleep(50 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for logger.processed.Load() < lines && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := logger.processed.Load(); got < lines {
+		t.Fatalf("timed out waiting for async logger to process %d lines (processed=%d)", lines, got)
+	}
 
 	if _, err := os.Stat(logPath + ".1"); err != nil {
 		t.Fatalf("expected rotated backup log %s.1 to exist: %v", logPath, err)

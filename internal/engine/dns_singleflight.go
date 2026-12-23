@@ -38,9 +38,10 @@ type dnsFlightWaiter struct {
 }
 
 type dnsFlight struct {
-	done    chan struct{}
-	waiters []dnsFlightWaiter
-	seen    map[string]struct{}
+	done        chan struct{}
+	waiters     []dnsFlightWaiter
+	seen        map[string]struct{}
+	syncWaiters int
 
 	resp []byte
 	age  time.Duration
@@ -187,6 +188,7 @@ func (g *dnsFlightGroup) Do(
 
 	g.mu.Lock()
 	if existing, ok := g.flights[key]; ok {
+		existing.syncWaiters++
 		g.mu.Unlock()
 		select {
 		case <-existing.done:

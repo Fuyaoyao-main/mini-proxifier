@@ -85,6 +85,7 @@ type SafeAsyncLogger struct {
 
 	persistDetails    atomic.Bool
 	diagnosticUntilMs atomic.Int64
+	processed         atomic.Int64
 }
 
 func NewSafeAsyncLogger(logPath string, sink io.Writer, maxBytes int64) *SafeAsyncLogger {
@@ -241,6 +242,7 @@ func (l *SafeAsyncLogger) loop() {
 				l.writeDisk(diskMsg)
 			}
 		}
+		l.processed.Add(1)
 	}
 	l.fileMu.Lock()
 	if l.file != nil {

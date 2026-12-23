@@ -21,6 +21,7 @@ func TestDNSFlightGroupCoalescesConcurrentDoAndRewritesTxID(t *testing.T) {
 	key := makeDNSFlightKey(1, "nano", "Play.GoogleAPIs.com.", 1)
 
 	var upstreamCalls atomic.Int32
+	leaderStarted := make(chan struct{}, 1)
 	gate := make(chan struct{})
 
 	const callers = 16
@@ -34,6 +35,10 @@ func TestDNSFlightGroupCoalescesConcurrentDoAndRewritesTxID(t *testing.T) {
 			defer wg.Done()
 			resp, age, _, err := fg.Do(context.Background(), key, id, func() ([]byte, time.Duration, error) {
 				upstreamCalls.Add(1)
+				select {
+				case leaderStarted <- struct{}{}:
+				default:
+				}
 				<-gate
 				ans := buildTestDNSQuery(0x0001, "play.googleapis.com", 1)
 				ans[2] |= 0x80
@@ -54,8 +59,27 @@ func TestDNSFlightGroupCoalescesConcurrentDoAndRewritesTxID(t *testing.T) {
 		}(txID)
 	}
 
-	// Give goroutines a brief moment to join the singleflight before releasing upstream.
-	time.Sleep(30 * time.Millisecond)
+	// Wait deterministically for the leader and all remaining followers to attach before releasing upstream.
+	select {
+	case <-leaderStarted:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("timed out waiting for singleflight leader to start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fg.mu.Lock()
+		f := fg.flights[key]
+		joined := 0
+		if f != nil {
+			joined = f.syncWaiters
+		}
+		fg.mu.Unlock()
+		if joined >= callers-1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	close(gate)
 	wg.Wait()
 	close(errs)
